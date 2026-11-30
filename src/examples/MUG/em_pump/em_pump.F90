@@ -31,7 +31,13 @@ REAL(r8) :: I0        = 1.d4       !< Peak current per coil segment [A]
 REAL(r8) :: ramp_time = 1.d-1      !< Linear ramp of the drive envelope [s]
 INTEGER(i4) :: nsteps    = 2000    !< Timesteps to take
 INTEGER(i4) :: rst_freq  = 50      !< Restart output frequency [steps]
-REAL(r8) :: dt        = 5.d-4      !< Timestep [s]
+REAL(r8) :: dt        = 5.d-4      !< Timestep [s]; the starting timestep when dt_adapt = T
+REAL(r8) :: t_end     = -1.d0      !< Stop once t >= t_end [s] (<= 0: run all nsteps)
+LOGICAL :: dt_adapt   = .FALSE.    !< Set each dt from recent linear iteration counts (as xmhd_2d does)
+INTEGER(i4) :: lin_target = 40     !< dt_adapt: target linear iterations per step
+REAL(r8) :: dt_grow   = 1.5d0      !< dt_adapt: max growth factor of dt per step
+REAL(r8) :: dt_max    = -1.d0      !< dt_adapt: dt cap [s] (<= 0: no cap)
+REAL(r8) :: dt_min_frac = 1.d-3    !< dt_adapt: abort if dt drops below dt_min_frac times the starting dt
 REAL(r8) :: rho_fluid = 1.94d3     !< Density [kg/m^3] (FLiBe ~600 C)
 REAL(r8) :: eta_fluid = 1.625d-3   !< Fluid resistivity [Ohm-m] (FLiBe)
 REAL(r8) :: eta_wall  = 1.2d-6     !< Duct wall resistivity [Ohm-m] (steel)
@@ -55,7 +61,7 @@ LOGICAL :: psi_outer_dirichlet = .TRUE. !< psi = 0 on the outer mesh boundary (p
 NAMELIST/em_pump_options/order,n_seg,n_per_lam,nsteps,rst_freq,dt,freq,I0,ramp_time, &
   rho_fluid,eta_fluid,eta_wall,eta_vac,nu_fluid,v_inlet,lin_tol,nl_tol,first_wall_region, &
   second_wall_region,iron_region,iron_core_region,iron_core_wall_region,coil_reg0,cyl,iron_jac_lift,iron_jac_deriv, &
-  flow_on,mf_b0,solver_pm,psi_outer_dirichlet
+  flow_on,mf_b0,solver_pm,psi_outer_dirichlet,t_end,dt_adapt,lin_target,dt_grow,dt_max,dt_min_frac
 
 !==============================================================================
 ! Other variables we need
@@ -69,6 +75,10 @@ REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: eta_reg
 LOGICAL, ALLOCATABLE, DIMENSION(:) :: fluid_reg,iron_reg
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: inlet_pdofs
 REAL(r8), PARAMETER :: ztol = 1.d-6, rtol = 1.d-6
+!---Adaptive timestep history (successful steps only)
+INTEGER(i4), PARAMETER :: NHIST = 3
+INTEGER(i4) :: its_hist(NHIST)
+REAL(r8) :: dt_hist(NHIST),dt0
 
 !==============================================================================
 ! Read options from oft.in
@@ -317,9 +327,16 @@ CALL pump_sim%rst_save(0.d0)
 END IF
 
 !==============================================================================
-! Time advance, cuts timestep in half if solve fails
+! Time advance, cuts timestep in half if solve fails. With dt_adapt, the next
+! dt is lin_target times the mean dt per linear iteration over the last NHIST
+! successful steps (xmhd_2d's rule), limited to dt_grow times the current dt
 !==============================================================================
+IF(dt_adapt .AND. lin_target < 1) CALL oft_abort('lin_target must be positive','em_pump',__FILE__)
+dt0 = dt
+its_hist = lin_target
+dt_hist = dt
 DO i=1,nsteps
+  IF(t_end > 0.d0 .AND. t >= t_end) EXIT
   nretry = 0
   DO
     CALL set_coils(t+dt)
@@ -333,6 +350,13 @@ DO i=1,nsteps
     dt = dt/2.d0
   END DO
   CALL report(i,t,dt,nl_its,l_its,nretry)
+  IF(dt_adapt)THEN
+    its_hist(MOD(i,NHIST)+1) = MAX(l_its,1)
+    dt_hist(MOD(i,NHIST)+1) = dt
+    dt = MIN(lin_target*SUM(dt_hist)/REAL(SUM(its_hist),8), dt_grow*dt)
+    IF(dt_max > 0.d0) dt = MIN(dt, dt_max)
+    IF(dt < dt_min_frac*dt0) CALL oft_abort('Timestep dropped too low','em_pump',__FILE__)
+  END IF
 END DO
 
 CALL pump_sim%plot()
