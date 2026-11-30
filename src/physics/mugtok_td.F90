@@ -125,6 +125,8 @@ contains
     procedure :: step => step_mugtok_td
     !> Restore the state from an rst file to resume a run
     procedure :: restart => mugtok_rst_restore
+    !> Set the I-coil currents in the solution, keeping the total poloidal flux (plasma + coil) unchanged
+    procedure :: set_coils => mugtok_set_coil_currents
     !> Plot from rst files
     procedure :: plot => mugtok_td_plot
 END TYPE oft_mugtok_td
@@ -2307,6 +2309,35 @@ CALL xmhd_2d_freeze_eta_temp(self%mug, self%u)
 CALL xmhd_2d_freeze_ohmic(self%mug, self%u)
 self%rst_count = rst_index
 end subroutine mugtok_rst_restore
+
+!------------------------------------------------------------------------------
+!> Set the I-coil currents held in the solution vector (and psi_vac) to coil_currents,
+!> shifting field 6 (plasma flux = total - psi_vac) so that the TOTAL poloidal flux is
+!> unchanged. Use after a restart when the coil currents at the restart time differ
+!> from the equilibrium ones (mugtok_rst_restore subtracts the equilibrium psi_vac), or
+!> to start a run whose prescribed coil currents differ from the equilibrium values.
+!------------------------------------------------------------------------------
+subroutine mugtok_set_coil_currents(self, coil_currents)
+class(oft_mugtok_td), intent(inout) :: self
+real(r8), intent(in) :: coil_currents(:) !< Coil currents (size ncoils, same units/order as equil%coil_currs)
+real(r8), pointer :: pold(:), pnew(:), psi(:), currs(:)
+integer(i4) :: i
+IF(self%tkmr%gs_device%ncoils <= 0) RETURN
+NULLIFY(pold, pnew, psi, currs)
+CALL self%mug%psi_vac%get_local(pold)
+CALL build_psi_vac(self, coil_currents)
+CALL self%mug%psi_vac%get_local(pnew)
+CALL self%u%get_local(psi, 6)
+psi = psi + pold - pnew
+CALL self%u%restore_local(psi, 6)
+CALL self%u%get_local(currs, self%coil_ind)
+DO i=1,self%tkmr%gs_device%ncoils
+  currs(i) = coil_currents(i)
+  self%tkmr%gs_equil%coil_currs(i) = coil_currents(i)
+END DO
+CALL self%u%restore_local(currs, self%coil_ind)
+DEALLOCATE(pold, pnew, psi, currs)
+end subroutine mugtok_set_coil_currents
 
 !------------------------------------------------------------------------------
 !> Plot saved restart states to XDMF/HDF5 output

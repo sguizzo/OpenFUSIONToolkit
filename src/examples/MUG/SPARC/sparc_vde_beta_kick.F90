@@ -70,6 +70,10 @@ INTEGER(i4) :: pol_mult_regs(16) = 0 !< Conductor regions whose poloidal (in-pla
 REAL(r8) :: pol_mult(16) = 1.d0 !< Factors on the in-plane eta of pol_mult_regs (toroidal eta unchanged). Test: emulate M3D-C1's apparent shell poloidal resistivity (inner ~13x, outer ~5x)
 REAL(r8) :: eta_vac_pol = -1.d0 !< Poloidal (in-plane) resistivity [Ohm*m] for the F (= R B_phi) equation in the non-plasma, non-conductor regions (vacuum, the gap between limiter and inner shell, between the shells, outside); <= 0 keeps mugtok_td's fallback 0.1 Ohm*m. M3D-C1 uses eta_vac = 1.94e-3 there. psi is unaffected (only the in-plane component is set)
 REAL(r8), allocatable, dimension(:) :: coil_currs_fixed !< Fixed coil currents passed to every step (step() overwrites equil%coil_currs internally, so a separate reference copy is needed)
+CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = '' !< Optional prescribed coil currents vs time: text file, first line 'nt ncol' (ncol = number of coil regions), then nt lines 't[s] I_1 .. I_ncol' (A/turn, coil_id order, as tokamaker/coil_currents). Linear in t, held at the end values outside the table. Each step uses the currents at t+dt; empty = coils fixed at the equilibrium values
+REAL(r8), allocatable, dimension(:) :: coil_tab_t !< Times of the coil_file table [s]
+REAL(r8), allocatable, dimension(:,:) :: coil_tab_I !< Coil currents of the coil_file table (ncol, nt)
+INTEGER(i4) :: coil_tab_nt = 0, ic_tab
 INTEGER(i4) :: nstep_total = 10000 !< Number of time steps (dt*nstep should approach the wall time ~ms)
 REAL(r8) :: t_kick_start = 1.d-6 !< Time at which the kappa_perp kick begins (let the system settle first) [s]
 REAL(r8) :: t_kick_dur = 6.5d-4 !< Duration of the kappa_perp kick [s] (0.3 ms)
@@ -166,7 +170,7 @@ NAMELIST/sparc_vde_options/force_rst,rst_start,visc_kick,visc_post,mass_scale_ki
   visc_sol_on_psi,visc_sol_psiN0,visc_sol_dpsiN,drag_rate,fix_F_boundary,ohmic_heating,lu_reanalyze,pre_nlocal,pre_overlap,pre_part,spitzer_fac,lu_package,dt_grow_steps,dt_post,dt_start,newton_backtrack,resid_dump, &
   dt_refactor_tol,pre_adapt,pre_max_age,pre_its_ratio,dt_adapt,lin_its_target,dt_hist,step_profile,kick_dt_adapt,dt_kick_max, &
   T_floor,kappa_par,visc_hyper,visc_hyper_pol,T_floor_cap,T_floor_rate,p_floor_T,p_floor_dT,eta_implicit,spitzer_smooth,eta_implicit_jac,ohmic_eta_implicit,eta_gap_pol,gap_regs,pol_mult_regs,pol_mult,eta_vac_pol,F0_vac, &
-  n_offset,T_offset,T_scale,kappa_kick,kappa_base,t_kick_start,t_kick_dur,spitzer_T_off
+  n_offset,T_offset,T_scale,kappa_kick,kappa_base,t_kick_start,t_kick_dur,spitzer_T_off,coil_file
 !------------------------------------------------------------------------------
 ! Initialize enviroment
 !---------------------------------------------------------------------------- d--
@@ -510,6 +514,19 @@ END SELECT
 ! internally, so a separate fixed reference copy is needed to pass in every step.
 ALLOCATE(coil_currs_fixed(machine%ncoil_regs))
 coil_currs_fixed = equil%coil_currs
+IF(LEN_TRIM(coil_file) > 0)THEN
+  OPEN(NEWUNIT=io_unit, FILE=TRIM(coil_file), STATUS='old', ACTION='read')
+  READ(io_unit,*) coil_tab_nt, ic_tab
+  IF(ic_tab /= machine%ncoil_regs) CALL oft_abort('coil_file: column count does not match the number of coil regions', &
+    'sparc_vde_beta_kick', __FILE__)
+  ALLOCATE(coil_tab_t(coil_tab_nt), coil_tab_I(ic_tab, coil_tab_nt))
+  DO ic_tab=1,coil_tab_nt
+    READ(io_unit,*) coil_tab_t(ic_tab), coil_tab_I(:,ic_tab)
+  END DO
+  CLOSE(io_unit)
+  WRITE(*,'(3A,I6,A,ES12.4,A,ES12.4,A)')' Prescribed coil currents from ',TRIM(coil_file),':',coil_tab_nt, &
+    ' times, t = ',coil_tab_t(1),' .. ',coil_tab_t(coil_tab_nt),' s'
+END IF
 
 ! Plot-only mode: write XDMF output from the existing mugtok_*.rst files and stop
 ! (range set by rst_start/rst_end in the mugtok_plot_options group)
@@ -547,9 +564,16 @@ END IF
 ! The restart index equals the step count, so the loop continues from step rst_start+1.
 IF(rst_start > 0)THEN
   CALL b_sim%restart(rst_start, t, dt_rst)
+  IF(coil_tab_nt > 0)THEN
+    CALL coil_interp(t, coil_currs_fixed); CALL b_sim%set_coils(coil_currs_fixed)
+    WRITE(*,'(A,ES14.6)')' Coil currents set from coil_file at the restart time t = ',t
+  END IF
   WRITE(*,'(A,I6,A,ES14.6,A,ES12.4)')' Resuming from restart file ',rst_start,'  t = ',t,'  dt = ',dt_rst
 END IF
 
+IF(coil_tab_nt > 0 .AND. rst_start <= 0)THEN
+  CALL coil_interp(t, coil_currs_fixed); CALL b_sim%set_coils(coil_currs_fixed)
+END IF
 DO i=rst_start+1,nstep_total
   ! Hold kappa_perp (region 1) at baseline, except during a short kick window
   ! [t_kick_start, t_kick_start+t_kick_dur) meant to trigger a VDE by transiently
@@ -649,6 +673,7 @@ DO i=rst_start+1,nstep_total
   IF(ohmic_heating) WRITE(*,'(A,ES12.4,A)') '  Ohmic power (start of step) = ', b_sim%mug%ohm_power, ' W'
   write(*,*) "opoint: ", b_sim%tkmr%gs_equil%o_point
   write(*,*) "diverted: ", b_sim%tkmr%gs_equil%diverted
+  IF(coil_tab_nt > 0) CALL coil_interp(t + dt, coil_currs_fixed)
   CALL b_sim%step(coil_currs_fixed, t, dt, nl_its, l_its, nretry)
   ! Stop once solver-failure retries have cut dt too far below this phase's starting dt
   ! (convergence has broken down); the restart file for this step is already written
@@ -683,4 +708,23 @@ CALL b_sim%plot()
 
 
 
+CONTAINS
+!> Coil currents of the coil_file table at time tq (linear interpolation, end values held outside the table)
+SUBROUTINE coil_interp(tq, currs)
+REAL(r8), INTENT(in) :: tq
+REAL(r8), INTENT(out) :: currs(:)
+INTEGER(i4) :: k
+REAL(r8) :: w
+IF(tq <= coil_tab_t(1))THEN
+  currs = coil_tab_I(:,1); RETURN
+END IF
+IF(tq >= coil_tab_t(coil_tab_nt))THEN
+  currs = coil_tab_I(:,coil_tab_nt); RETURN
+END IF
+DO k=1,coil_tab_nt-1
+  IF(tq < coil_tab_t(k+1)) EXIT
+END DO
+w = (tq - coil_tab_t(k))/(coil_tab_t(k+1) - coil_tab_t(k))
+currs = (1.d0 - w)*coil_tab_I(:,k) + w*coil_tab_I(:,k+1)
+END SUBROUTINE coil_interp
 END PROGRAM gs_driver_full
