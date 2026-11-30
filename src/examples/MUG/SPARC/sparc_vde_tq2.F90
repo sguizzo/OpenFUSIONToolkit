@@ -86,7 +86,7 @@ INTEGER(i4) :: pol_mult_regs(16) = 0 !< Conductor regions whose poloidal (in-pla
 REAL(r8) :: pol_mult(16) = 1.d0 !< Factors on the in-plane eta of pol_mult_regs (toroidal eta unchanged). Test: emulate M3D-C1's apparent shell poloidal resistivity (inner ~13x, outer ~5x)
 REAL(r8) :: eta_vac_pol = -1.d0 !< Poloidal (in-plane) resistivity [Ohm*m] for the F (= R B_phi) equation in the non-plasma, non-conductor regions (vacuum, the gap between limiter and inner shell, between the shells, outside); <= 0 keeps mugtok_td's fallback 0.1 Ohm*m. M3D-C1 uses eta_vac = 1.94e-3 there. psi is unaffected (only the in-plane component is set)
 REAL(r8), allocatable, dimension(:) :: coil_currs_fixed !< Fixed coil currents passed to every step (step() overwrites equil%coil_currs internally, so a separate reference copy is needed)
-CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = '' !< Optional prescribed coil currents vs time: text file, first line 'nt ncol' (ncol = number of coil regions), then nt lines 't[s] I_1 .. I_ncol' (A/turn, coil_id order, as tokamaker/coil_currents). Linear in t, held at the end values outside the table. Each step uses the currents at t+dt; empty = coils fixed at the equilibrium values
+CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = '' !< Optional prescribed coil currents vs time: text file, first line 'nt ncol' (ncol = number of coil regions), then nt lines 't[s] I_1 .. I_ncol' (A/turn, coil_id order, as tokamaker/coil_currents; scaled by mu0 on reading, like equil%coil_currs). Linear in t, held at the end values outside the table. Each step uses the currents at t+dt; empty = coils fixed at the equilibrium values
 REAL(r8), allocatable, dimension(:) :: coil_tab_t !< Times of the coil_file table [s]
 REAL(r8), allocatable, dimension(:,:) :: coil_tab_I !< Coil currents of the coil_file table (ncol, nt)
 INTEGER(i4) :: coil_tab_nt = 0, ic_tab
@@ -535,6 +535,7 @@ IF(LEN_TRIM(coil_file) > 0)THEN
     READ(io_unit,*) coil_tab_t(ic_tab), coil_tab_I(:,ic_tab)
   END DO
   CLOSE(io_unit)
+  coil_tab_I = coil_tab_I*mu0 ! file is in A/turn; equil%coil_currs (and step()) use mu0*A/turn
   WRITE(*,'(3A,I6,A,ES12.4,A,ES12.4,A)')' Prescribed coil currents from ',TRIM(coil_file),':',coil_tab_nt, &
     ' times, t = ',coil_tab_t(1),' .. ',coil_tab_t(coil_tab_nt),' s'
 END IF
