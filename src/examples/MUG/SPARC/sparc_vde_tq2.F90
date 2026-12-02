@@ -39,7 +39,7 @@ USE fem_base, ONLY: oft_ml_fem_type
 USE mugtok_td
 USE oft_lu, ONLY: oft_lusolver
 USE xmhd_2d, ONLY: spitzer_smooth_2d => spitzer_smooth, spitzer_fac_2d => spitzer_fac, &
-  spitzer_T_off_2d => spitzer_T_off
+  spitzer_T_off_2d => spitzer_T_off, xmhd_2d_freeze_eta_temp, xmhd_2d_freeze_ohmic
 USE oft_native_solvers, ONLY: oft_bjprecond
 
 IMPLICIT NONE
@@ -164,6 +164,7 @@ REAL(r8) :: n_scale !< Density scale [m^-3] (computed from axis pressure balance
 REAL(r8) :: n_offset = 6.3907395d19 !< Density offset [m^-3] (must be > 0)
 REAL(r8) :: T_scale = 1.9568088d4 !< Temperature scale [eV]
 REAL(r8) :: T_offset = 7.8d0 !< Temperature offset [eV]
+REAL(r8) :: T_wall = -1.d0 !< If > 0: after loading the restart, set T to T_wall [eV] on every pinned temperature DOF (T_bc: all DOFs touched by a non-MHD cell, incl. the plasma-wall interface), i.e. the wall temperature the plasma sees; <= 0 (default): keep the restart file's values. T_offset only sets them on a fresh start (mugtok_seed_fields)
 REAL(r8) :: p_axis_eq, p_axis_nT !< Equilibrium vs. 2*k*n*T pressure on axis [Pa] (diagnostic)
 REAL(r8) :: lin_tol = 1.d-7 !< Absolute tolerance of the linear (GMRES) solve (set in oft.in group sparc_vde_options)
 REAL(r8) :: lin_rtol = 1.d-14 !< Relative tolerance of the linear (GMRES) solve, |r|/|r0| (mugtok_td lin_rtol): GMRES stops at whichever of lin_tol / lin_rtol is met first. Default: off (absolute lin_tol only)
@@ -188,7 +189,7 @@ NAMELIST/sparc_vde_options/rst_start,visc_kick,visc_post,mass_scale_kick,mass_sc
   visc_sol_on_psi,visc_sol_psiN0,visc_sol_dpsiN,drag_rate,fix_F_boundary,ohmic_heating,lu_reanalyze,pre_nlocal,pre_overlap,pre_part,spitzer_fac,lu_package,dt_grow_steps,dt_post,newton_backtrack,resid_dump, &
   dt_refactor_tol,pre_adapt,pre_max_age,pre_its_ratio,dt_adapt,lin_its_target,dt_hist,step_profile, &
   T_floor,kappa_par,kappa_tq2,tq2_t_start,tq2_dur,dt_tq2,dt_cq,mass_scale_tq2,mass_scale_cq,eta_implicit,spitzer_smooth,eta_implicit_jac,ohmic_eta_implicit,eta_gap_pol,gap_regs,pol_mult_regs,pol_mult,eta_vac_pol,visc_hyper,visc_hyper_pol,dt_tq2_adapt,dt_tq2_max, &
-  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file
+  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall
 !------------------------------------------------------------------------------
 ! Initialize enviroment
 !---------------------------------------------------------------------------- d--
@@ -556,6 +557,17 @@ IF(rst_start > 0)THEN
     WRITE(*,'(A,ES14.6)')' Coil currents set from coil_file at the restart time t = ',t
   END IF
   WRITE(*,'(A,I6,A,ES14.6,A,ES12.4)')' Resuming from restart file ',rst_start,'  t = ',t,'  dt = ',dt_rst
+  IF(T_wall > 0.d0)THEN ! wall temperature: overwrite the pinned T DOFs, then refreeze eta/ohmic as the restart did
+    NULLIFY(tmp_arr)
+    CALL b_sim%u%get_local(tmp_arr, 5)
+    IF(SIZE(tmp_arr) /= SIZE(b_sim%mug%T_bc)) CALL oft_abort('T_wall: T field and T_bc sizes differ','sparc_vde_tq2',__FILE__)
+    WHERE(b_sim%mug%T_bc) tmp_arr = T_wall
+    CALL b_sim%u%restore_local(tmp_arr, 5)
+    DEALLOCATE(tmp_arr)
+    CALL xmhd_2d_freeze_eta_temp(b_sim%mug, b_sim%u)
+    CALL xmhd_2d_freeze_ohmic(b_sim%mug, b_sim%u)
+    WRITE(*,'(A,F8.3,A,I8,A)')' T_wall: temperature set to',T_wall,' eV on',COUNT(b_sim%mug%T_bc),' pinned DOFs (the wall)'
+  END IF
 END IF
 
 IF(rst_start <= 0)THEN
