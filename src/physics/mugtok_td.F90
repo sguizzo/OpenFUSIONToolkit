@@ -19,7 +19,7 @@ USE fem_composite, ONLY: oft_fem_comp_type, fem_graph_create
 USE fem_utils, ONLY: fem_dirichlet_diag, fem_dirichlet_vec
 USE oft_lag_basis, ONLY: oft_scalar_bfem, oft_blag_eval, oft_blag_geval, oft_blag_npos
 USE oft_blag_operators, ONLY: oft_blag_vproject, oft_blag_getmop, oft_lag_bginterp
-USE mhd_utils, ONLY: mu0
+USE mhd_utils, ONLY: mu0, proton_mass, elec_charge
 USE oft_gs, ONLY: gs_epsilon, gs_equil, gs_factory, gs_update_bounds, gs_test_bounds, flux_func, build_dels
 USE oft_gs_td, ONLY: oft_tmaker_td_mfop, build_vac_op, apply_rhs
 USE oft_mesh_local_util, ONLY: mesh_local_findedge
@@ -67,6 +67,9 @@ REAL(r8) :: f_scale_prev = 1.d0 !< FF' scale (tkmr%f_scale) from previous timest
 CLASS(flux_func), POINTER :: I_prev => NULL() !< FF' profile (gs_equil%I) from previous timestep
 LOGICAL :: mhd_plasma = .FALSE. !< True when the plasma (region 1) is evolved with MHD (set by setup_mhd)
 LOGICAL :: fix_F_boundary = .TRUE. !< If true (default; set before setup_mhd), hold F = R B_phi at its initial value on the outer boundary of the mesh (Dirichlet; fixed TF current, as M3D-C1's iconst_bz=1) instead of the natural no-current condition, which conserves the total toroidal flux of the domain
+LOGICAL :: sheath_bc = .FALSE. !< Sheath heat-flux boundary condition for T at the plasma-wall interface (set before setup_mhd): the interface T DOFs are freed (no longer pinned) and the conducted heat flux out of the plasma is set to the sheath flux, -n chi grad(T).n_out = (sheath_gamma/2) n T c_s(T), c_s = sqrt(2 e T/sheath_mi) (add_t_sheath_terms / add_t_sheath_jac). .FALSE.: fixed T (Dirichlet) on the interface
+REAL(r8) :: sheath_gamma = 7.d0 !< Sheath heat transmission factor (electrons + ions); enters as sheath_gamma/2 because the T equation is per particle of one species (p = 2 n T)
+REAL(r8) :: sheath_mi = 2.014d0*proton_mass !< Ion mass in the sheath sound speed [kg]: the physical ion mass, independent of the mass enhancement
 INTEGER(i4) :: pre_freq = 1 !< Rebuild the approximate Jacobian and refactor the preconditioner every pre_freq steps (always on a dt change, on request via pre_force_update, and before halving dt after a Newton failure with a stale preconditioner)
 LOGICAL :: lu_reanalyze = .FALSE. !< Redo the LU symbolic analysis (ordering) at every preconditioner rebuild. The Jacobian's sparsity pattern is fixed, so by default only the first factorization of the preconditioner does the analysis and later rebuilds refactor numerically (MUMPS job 2 instead of 4); .TRUE. restores the old behaviour
 LOGICAL :: lu_analysed = .FALSE. !< The preconditioner's LU has had its symbolic analysis (first rebuild). Needed because pre%update(new_pattern) overwrites the solver's update_graph flag even before its first factorization, so the first rebuild must request the analysis explicitly
@@ -886,6 +889,15 @@ DO i=1,mesh%nc
     END DO
   END IF
 END DO
+!With the sheath heat-flux BC, T is free on every DOF of an MHD cell (incl. the interface with the
+!non-MHD regions); only DOFs touched by non-MHD cells alone stay pinned (they no longer enter the plasma T rows)
+IF(self%sheath_bc .AND. evolve_temp)THEN
+  DO i=1,mesh%nc
+    IF(.NOT.mhd_flag(mesh%reg(i)))CYCLE
+    CALL lag_rep%ncdofs(i,cell_dofs)
+    mhd_sim%T_bc(cell_dofs) = .FALSE.
+  END DO
+END IF
 DEALLOCATE(cell_dofs)
 
 self%mug => mhd_sim
@@ -1499,6 +1511,7 @@ CALL self%parent_sim%mug%nlfun%apply_real(a,b)
 
 !---Add F RHS in the non-MHD regions, which are currently not computed in either code
 CALL add_f_terms(self, a, b, 0.d0) !use dt = 0 to get RHS 
+CALL add_t_sheath_terms(self, a, b, 0.d0) !sheath BC: no RHS part (returns for dt = 0)
 NULLIFY(tmp_arr1)
 CALL b%get_local(tmp_arr1, 6) !put psi RHS into tmp array to add to TokaMaker
 
@@ -1623,6 +1636,7 @@ CALL prof_toc(9)
 !---Add F LHS in the non-MHD regions, which are currently not computed in either code
 CALL prof_tic(10)
 CALL add_f_terms(self, a, b, self%dt)
+CALL add_t_sheath_terms(self, a, b, self%dt)
 CALL prof_toc(10)
 NULLIFY(tmp_arr1)
 CALL b%get_local(tmp_arr1, 6)
@@ -1887,6 +1901,107 @@ CALL a%restore_local(by_weights, 7)
 end subroutine add_f_terms
 
 !------------------------------------------------------------------------------
+!> Plasma-side cell and local edge index of every edge of the limiter contour
+!! (the plasma-region boundary), as the contour loop of add_f_terms but picking
+!! the region-1 cell: elist(1,i) = local edge index, elist(2,i) = cell.
+!------------------------------------------------------------------------------
+subroutine sheath_edge_list(dev, elist)
+type(gs_factory), pointer, intent(in) :: dev !< TokaMaker device (limiter contour)
+integer(i4), allocatable, intent(out) :: elist(:,:) !< (local edge, cell) per contour segment
+integer(i4) :: i, je, m, nlim
+nlim = dev%nlim_con
+ALLOCATE(elist(2,nlim))
+DO i=1,nlim
+  IF(i < nlim)THEN
+    je = ABS(mesh_local_findedge(mesh,[dev%lim_con(i),dev%lim_con(i+1)]))
+  ELSE
+    je = ABS(mesh_local_findedge(mesh,[dev%lim_con(nlim),dev%lim_con(1)]))
+  END IF
+  !---Pick the cell on the plasma (region 1) side of the edge
+  IF(mesh%reg(mesh%lec(mesh%kec(je))) == 1)THEN
+    elist(2,i) = mesh%lec(mesh%kec(je))
+  ELSE
+    elist(2,i) = mesh%lec(mesh%kec(je)+1)
+  END IF
+  DO m=1,3
+    IF(je == ABS(mesh%lce(m,elist(2,i))))THEN
+      elist(1,i) = m
+      EXIT
+    END IF
+  END DO
+END DO
+end subroutine sheath_edge_list
+
+!------------------------------------------------------------------------------
+!> Sheath heat-flux boundary condition for T (sheath_bc): the boundary term of
+!! the weakly-integrated conduction operator of the T equation (xmhd_2d), with
+!! the conducted flux out of the plasma set to the sheath flux,
+!!   (kappa_T grad T).n_out = -(sheath_gamma/2) T c_s(T),  c_s = sqrt(2 e T/sheath_mi),
+!! i.e. + dt * oint phi_i (sheath_gamma/2) T c_s R dl over the limiter contour,
+!! integrated on the plasma-side cell as the contour loop of add_f_terms
+!! (1D quadrature, edge barycentric coordinates). Implicit: no RHS part (dt = 0).
+!------------------------------------------------------------------------------
+subroutine add_t_sheath_terms(self, a, b, dt)
+class(oft_mugtok_td_mfop), intent(inout) :: self
+class(oft_vector), target, intent(inout) :: a !< Source field
+class(oft_vector), intent(inout) :: b !< Result
+real(r8), intent(in) :: dt !< Timestep (0 for the RHS)
+real(r8), pointer, dimension(:) :: T_weights, T_res
+type(gs_factory), pointer :: dev
+type(oft_quad_type) :: quad_1d
+integer(i4), allocatable :: elist(:,:), cell_dofs(:)
+real(r8), allocatable :: basis_vals(:), T_loc(:), ff(:), res_loc(:)
+integer(i4) :: i, k, jr, cell, ed
+real(r8) :: pts(2,2), dlen, coords(3), T, cs, fac
+IF(.NOT.self%parent_sim%sheath_bc) RETURN
+IF(dt <= 0.d0) RETURN
+IF(self%parent_sim%mug%incomp) RETURN !field 5 is the pressure (other FE space) when incompressible
+dev => self%parent_sim%tkmr%gs_device
+CALL sheath_edge_list(dev, elist)
+NULLIFY(T_weights, T_res)
+CALL a%get_local(T_weights, 5)
+CALL b%get_local(T_res, 5)
+CALL set_quad_1d(quad_1d, lag_rep%order+2)
+fac = 0.5d0*self%parent_sim%sheath_gamma
+!$omp parallel private(cell,ed,cell_dofs,T_loc,basis_vals,ff,res_loc,pts,dlen,k,jr,coords,T,cs)
+ALLOCATE(cell_dofs(lag_rep%nce), T_loc(lag_rep%nce), basis_vals(lag_rep%nce), res_loc(lag_rep%nce), ff(3))
+!$omp do
+DO i=1,SIZE(elist,2)
+  cell = elist(2,i)
+  ed = elist(1,i)
+  CALL lag_rep%ncdofs(cell, cell_dofs)
+  T_loc = T_weights(cell_dofs)
+  pts(:,1) = mesh%r(1:2, mesh%lc(mesh%cell_ed(1,ed),cell))
+  pts(:,2) = mesh%r(1:2, mesh%lc(mesh%cell_ed(2,ed),cell))
+  dlen = SQRT(SUM((pts(:,1) - pts(:,2))**2))
+  res_loc = 0.d0
+  DO k=1,quad_1d%np
+    ff = 0.d0
+    ff(mesh%cell_ed(1,ed)) = quad_1d%pts(1,k)
+    ff(mesh%cell_ed(2,ed)) = 1.d0 - quad_1d%pts(1,k)
+    coords = mesh%log2phys(cell, ff)
+    DO jr=1,lag_rep%nce
+      CALL oft_blag_eval(lag_rep, cell, jr, ff, basis_vals(jr))
+    END DO
+    T = MAX(DOT_PRODUCT(T_loc, basis_vals), 0.d0)
+    cs = SQRT(2.d0*elec_charge*T/self%parent_sim%sheath_mi)
+    res_loc = res_loc + dt*fac*T*cs*basis_vals*(coords(1)+gs_epsilon)*dlen*quad_1d%wts(k)
+  END DO
+  DO jr=1,lag_rep%nce
+    IF(self%parent_sim%mug%T_bc(cell_dofs(jr))) CYCLE !Dirichlet T rows keep their residual
+    !$omp atomic
+    T_res(cell_dofs(jr)) = T_res(cell_dofs(jr)) + res_loc(jr)
+  END DO
+END DO
+DEALLOCATE(cell_dofs, T_loc, basis_vals, res_loc, ff)
+!$omp end parallel
+CALL b%restore_local(T_res, 5)
+CALL a%restore_local(T_weights, 5)
+DEALLOCATE(T_res, T_weights, elist)
+CALL quad_1d%delete()
+end subroutine add_t_sheath_terms
+
+!------------------------------------------------------------------------------
 !> Snapshot current FF' profile and f_scale into the sim's
 !! f_scale_prev / I_prev, so the next step's RHS pass of add_f_diff uses
 !! these previous-step values while the LHS uses whatever is set/computed for
@@ -2032,6 +2147,75 @@ IF(self%F0_node > 0)THEN
   DEALLOCATE(plasma_no_F0)
 END IF
 end subroutine add_f_jac
+
+!------------------------------------------------------------------------------
+!> Jacobian of add_t_sheath_terms: d/dT of dt*(sheath_gamma/2)*T*c_s(T) = dt*(sheath_gamma/2)*1.5*c_s(T),
+!! as an edge mass-type block in the T/T block (field 5), T from the state `a`.
+!------------------------------------------------------------------------------
+subroutine add_t_sheath_jac(self, mat, a)
+class(oft_mugtok_td), intent(inout) :: self !< simulation object
+class(oft_matrix), pointer, intent(inout) :: mat !< Matrix to add entries to
+class(oft_vector), intent(inout) :: a !< State the Jacobian is built at
+real(r8), pointer, dimension(:) :: T_weights
+type(gs_factory), pointer :: dev
+type(oft_quad_type) :: quad_1d
+integer(i4), allocatable :: elist(:,:), cell_dofs(:)
+real(r8), allocatable :: basis_vals(:), T_loc(:), ff(:), jac_loc(:,:)
+integer(i4) :: i, k, jr, jc, cell, ed
+real(r8) :: pts(2,2), dlen, coords(3), T, cs, fac, dt
+IF(.NOT.self%sheath_bc) RETURN
+IF(self%mug%incomp) RETURN
+dt = self%nlfun%dt
+dev => self%tkmr%gs_device
+CALL sheath_edge_list(dev, elist)
+NULLIFY(T_weights)
+CALL a%get_local(T_weights, 5)
+CALL set_quad_1d(quad_1d, lag_rep%order+2)
+fac = 0.5d0*self%sheath_gamma
+!$omp parallel private(cell,ed,cell_dofs,T_loc,basis_vals,ff,jac_loc,pts,dlen,k,jr,jc,coords,T,cs)
+ALLOCATE(cell_dofs(lag_rep%nce), T_loc(lag_rep%nce), basis_vals(lag_rep%nce), ff(3), &
+         jac_loc(lag_rep%nce,lag_rep%nce))
+!$omp do
+DO i=1,SIZE(elist,2)
+  cell = elist(2,i)
+  ed = elist(1,i)
+  CALL lag_rep%ncdofs(cell, cell_dofs)
+  T_loc = T_weights(cell_dofs)
+  pts(:,1) = mesh%r(1:2, mesh%lc(mesh%cell_ed(1,ed),cell))
+  pts(:,2) = mesh%r(1:2, mesh%lc(mesh%cell_ed(2,ed),cell))
+  dlen = SQRT(SUM((pts(:,1) - pts(:,2))**2))
+  jac_loc = 0.d0
+  DO k=1,quad_1d%np
+    ff = 0.d0
+    ff(mesh%cell_ed(1,ed)) = quad_1d%pts(1,k)
+    ff(mesh%cell_ed(2,ed)) = 1.d0 - quad_1d%pts(1,k)
+    coords = mesh%log2phys(cell, ff)
+    DO jr=1,lag_rep%nce
+      CALL oft_blag_eval(lag_rep, cell, jr, ff, basis_vals(jr))
+    END DO
+    T = MAX(DOT_PRODUCT(T_loc, basis_vals), 0.d0)
+    cs = SQRT(2.d0*elec_charge*T/self%sheath_mi)
+    DO jr=1,lag_rep%nce
+      DO jc=1,lag_rep%nce
+        jac_loc(jr,jc) = jac_loc(jr,jc) + dt*fac*1.5d0*cs*basis_vals(jr)*basis_vals(jc) &
+          *(coords(1)+gs_epsilon)*dlen*quad_1d%wts(k)
+      END DO
+    END DO
+  END DO
+  !$omp critical
+  DO jr=1,lag_rep%nce
+    IF(self%mug%T_bc(cell_dofs(jr))) CYCLE !Dirichlet T rows keep their identity row
+    CALL mat%add_values([cell_dofs(jr)], cell_dofs, RESHAPE(jac_loc(jr,:),[1,lag_rep%nce]), &
+                        1, lag_rep%nce, 5, 5)
+  END DO
+  !$omp end critical
+END DO
+DEALLOCATE(cell_dofs, T_loc, basis_vals, ff, jac_loc)
+!$omp end parallel
+CALL a%restore_local(T_weights, 5)
+DEALLOCATE(T_weights, elist)
+CALL quad_1d%delete()
+end subroutine add_t_sheath_jac
 
 !------------------------------------------------------
 ! Build approximate Jacobian for preconditioning
@@ -2186,6 +2370,7 @@ END DO
 
 !---Add missing F contributions corresponding to add_f_terms 
 CALL add_f_jac(self, mat)
+CALL add_t_sheath_jac(self, mat, a)
 
 CALL self%aug_vec%new(tmp)
 CALL mat%assemble(tmp)

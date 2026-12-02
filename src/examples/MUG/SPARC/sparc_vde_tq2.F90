@@ -165,6 +165,9 @@ REAL(r8) :: n_offset = 6.3907395d19 !< Density offset [m^-3] (must be > 0)
 REAL(r8) :: T_scale = 1.9568088d4 !< Temperature scale [eV]
 REAL(r8) :: T_offset = 7.8d0 !< Temperature offset [eV]
 REAL(r8) :: T_wall = -1.d0 !< If > 0: after loading the restart, set T to T_wall [eV] on every pinned temperature DOF (T_bc: all DOFs touched by a non-MHD cell, incl. the plasma-wall interface), i.e. the wall temperature the plasma sees; <= 0 (default): keep the restart file's values. T_offset only sets them on a fresh start (mugtok_seed_fields)
+LOGICAL :: sheath_bc = .FALSE. !< Sheath heat-flux BC for T at the plasma-wall interface instead of a fixed wall temperature: the interface T DOFs float and the conducted heat flux out of the plasma equals (sheath_gamma/2) n T c_s, c_s = sqrt(2 e T/m_i) with m_i = sheath_mi_amu (mugtok_td sheath_bc, add_t_sheath_terms)
+REAL(r8) :: sheath_gamma = 7.d0 !< Sheath heat transmission factor (electrons + ions)
+REAL(r8) :: sheath_mi_amu = 2.014d0 !< Ion mass in the sheath sound speed [amu]: the physical mass, independent of mass_scale
 REAL(r8) :: p_axis_eq, p_axis_nT !< Equilibrium vs. 2*k*n*T pressure on axis [Pa] (diagnostic)
 REAL(r8) :: lin_tol = 1.d-7 !< Absolute tolerance of the linear (GMRES) solve (set in oft.in group sparc_vde_options)
 REAL(r8) :: lin_rtol = 1.d-14 !< Relative tolerance of the linear (GMRES) solve, |r|/|r0| (mugtok_td lin_rtol): GMRES stops at whichever of lin_tol / lin_rtol is met first. Default: off (absolute lin_tol only)
@@ -189,7 +192,7 @@ NAMELIST/sparc_vde_options/rst_start,visc_kick,visc_post,mass_scale_kick,mass_sc
   visc_sol_on_psi,visc_sol_psiN0,visc_sol_dpsiN,drag_rate,fix_F_boundary,ohmic_heating,lu_reanalyze,pre_nlocal,pre_overlap,pre_part,spitzer_fac,lu_package,dt_grow_steps,dt_post,newton_backtrack,resid_dump, &
   dt_refactor_tol,pre_adapt,pre_max_age,pre_its_ratio,dt_adapt,lin_its_target,dt_hist,step_profile, &
   T_floor,kappa_par,kappa_tq2,tq2_t_start,tq2_dur,dt_tq2,dt_cq,mass_scale_tq2,mass_scale_cq,eta_implicit,spitzer_smooth,eta_implicit_jac,ohmic_eta_implicit,eta_gap_pol,gap_regs,pol_mult_regs,pol_mult,eta_vac_pol,visc_hyper,visc_hyper_pol,dt_tq2_adapt,dt_tq2_max, &
-  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall
+  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall,sheath_bc,sheath_gamma,sheath_mi_amu
 !------------------------------------------------------------------------------
 ! Initialize enviroment
 !---------------------------------------------------------------------------- d--
@@ -414,6 +417,10 @@ IF(eta_vac_pol > 0.d0)THEN ! poloidal resistivity of the non-plasma, non-conduct
 END IF
 WRITE(*,'(A,ES12.4,A)')' Poloidal resistivity of vacuum/gap regions (eta_vac_pol) = ',eta_vac_pol,' Ohm*m (<= 0: fallback 0.1)'
 b_sim%fix_F_boundary = fix_F_boundary
+b_sim%sheath_bc = sheath_bc
+b_sim%sheath_gamma = sheath_gamma
+b_sim%sheath_mi = sheath_mi_amu*proton_mass
+IF(sheath_bc)WRITE(*,'(A,F6.2,A,F7.3,A)')' Sheath heat-flux BC for T at the plasma-wall interface: gamma =',sheath_gamma,', m_i =',sheath_mi_amu,' amu'
 WRITE(*,'(A,L2)')' Fixed F = R*B_phi on the outer boundary (fix_F_boundary): ',fix_F_boundary
 b_sim%pre_nlocal = pre_nlocal
 b_sim%pre_overlap = pre_overlap
