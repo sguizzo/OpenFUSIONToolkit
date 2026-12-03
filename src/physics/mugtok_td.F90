@@ -2874,7 +2874,51 @@ CALL wrk%delete()
 DEALLOCATE(wrk)
 self%n_resid_dumps = self%n_resid_dumps + 1
 WRITE(*,'(A,I3,A,ES12.4,A,ES12.4)')' Residual dump',self%n_resid_dumps,' (mugtok_resid): t =',time,'  |F| =',fnorm
+CALL mugtok_pre_check(self)
 END SUBROUTINE mugtok_dump_residual
+!---------------------------------------------------------------------------------
+!> DIAGNOSTIC (2026-12-03, with resid_dump; at most 4 per run): split a failed linear solve into
+!! preconditioner (LU) error and approximate-Jacobian error. For the residual r = F(u)-rhs at the
+!! failed iterate, z = P^{-1} r with P the preconditioner; then per field block:
+!!   |r|, |J z - r| (LU accuracy on its own matrix J = jac_op), |A z - J z| (A = matrix-free operator
+!!   linearized at the last Newton iterate, i.e. what GMRES sees), |A z - r|.
+!! |J z - r| >> 0: the factorization is broken. |A z - J z| >> 0: J does not represent A on z.
+!---------------------------------------------------------------------------------
+SUBROUTINE mugtok_pre_check(self)
+CLASS(oft_mugtok_td), INTENT(inout) :: self
+CLASS(oft_vector), POINTER :: r, z, jz, az, d
+REAL(r8), POINTER :: vals(:)
+REAL(r8) :: nr(4)
+INTEGER(i4) :: k
+INTEGER(i4), SAVE :: n_checks = 0
+IF(n_checks >= 4)RETURN
+n_checks = n_checks + 1
+NULLIFY(r, z, jz, az, d, vals)
+CALL self%u%new(r); CALL self%u%new(z); CALL self%u%new(jz); CALL self%u%new(az); CALL self%u%new(d)
+CALL self%nlfun%apply(self%u, r)
+CALL r%add(1.d0, -1.d0, self%rhs)
+CALL z%set(0.d0)
+CALL self%pre%apply(z, r) ! z = P^{-1} r (OFT solver convention: apply(u, g) solves A u = g)
+CALL self%nlfun%apply(self%u, r) ! restore r (apply may overwrite its RHS argument)
+CALL r%add(1.d0, -1.d0, self%rhs)
+CALL self%nlfun%jac_op%apply(z, jz)
+CALL self%mfmat%apply(z, az)
+WRITE(*,'(A,I2,A,ES11.3,A,ES11.3,A,ES11.3,A,ES11.3)')' PRECHECK',n_checks,':  |r| =',SQRT(r%dot(r)), &
+  '  |z| =',SQRT(z%dot(z)),'  |Jz| =',SQRT(jz%dot(jz)),'  |Az| =',SQRT(az%dot(az))
+WRITE(*,'(A)')' PRECHECK field        |r|        |Jz-r|     |Az-Jz|      |Az-r|        |z|'
+DO k=1,r%nblocks
+  CALL r%get_local(vals,k); nr(1) = SQRT(SUM(vals**2)); DEALLOCATE(vals)
+  CALL d%add(0.d0,1.d0,jz,-1.d0,r); CALL d%get_local(vals,k); nr(2) = SQRT(SUM(vals**2)); DEALLOCATE(vals)
+  CALL d%add(0.d0,1.d0,az,-1.d0,jz); CALL d%get_local(vals,k); nr(3) = SQRT(SUM(vals**2)); DEALLOCATE(vals)
+  CALL d%add(0.d0,1.d0,az,-1.d0,r); CALL d%get_local(vals,k); nr(4) = SQRT(SUM(vals**2)); DEALLOCATE(vals)
+  CALL z%get_local(vals,k)
+  WRITE(*,'(A,I3,5ES12.3)')' PRECHECK ',k,nr,SQRT(SUM(vals**2))
+  DEALLOCATE(vals)
+END DO
+FLUSH(6)
+CALL r%delete; CALL z%delete; CALL jz%delete; CALL az%delete; CALL d%delete
+DEALLOCATE(r, z, jz, az, d)
+END SUBROUTINE mugtok_pre_check
 !---------------------------
 ! Update matrix-free operatior 
 !---------------------------
