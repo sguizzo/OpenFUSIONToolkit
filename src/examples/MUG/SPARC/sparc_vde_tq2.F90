@@ -167,6 +167,7 @@ REAL(r8) :: T_offset = 7.8d0 !< Temperature offset [eV]
 REAL(r8) :: T_wall = -1.d0 !< If > 0: after loading the restart, set T to T_wall [eV] on every pinned temperature DOF (T_bc: all DOFs touched by a non-MHD cell, incl. the plasma-wall interface), i.e. the wall temperature the plasma sees; <= 0 (default): keep the restart file's values. T_offset only sets them on a fresh start (mugtok_seed_fields)
 LOGICAL :: sheath_bc = .FALSE. !< Sheath heat-flux BC for T at the plasma-wall interface instead of a fixed wall temperature: the interface T DOFs float and the conducted heat flux out of the plasma equals (sheath_gamma/2) n T c_s, c_s = sqrt(2 e T/m_i) with m_i = sheath_mi_amu (mugtok_td sheath_bc, add_t_sheath_terms)
 REAL(r8) :: sheath_gamma = 7.d0 !< Sheath heat transmission factor (electrons + ions)
+LOGICAL :: toroidal_flow = .FALSE. !< Evolve the toroidal velocity v_phi in the MHD region (setup_mhd toroidal_flow; pinned to 0 outside it). Default .FALSE. = v_phi pinned to 0 everywhere, as in all runs before 2026-12-03
 REAL(r8) :: sheath_mi_amu = 2.014d0 !< Ion mass in the sheath sound speed [amu]: the physical mass, independent of mass_scale
 REAL(r8) :: p_axis_eq, p_axis_nT !< Equilibrium vs. 2*k*n*T pressure on axis [Pa] (diagnostic)
 REAL(r8) :: lin_tol = 1.d-7 !< Absolute tolerance of the linear (GMRES) solve (set in oft.in group sparc_vde_options)
@@ -192,7 +193,7 @@ NAMELIST/sparc_vde_options/rst_start,visc_kick,visc_post,mass_scale_kick,mass_sc
   visc_sol_on_psi,visc_sol_psiN0,visc_sol_dpsiN,drag_rate,fix_F_boundary,ohmic_heating,lu_reanalyze,pre_nlocal,pre_overlap,pre_part,spitzer_fac,lu_package,dt_grow_steps,dt_post,newton_backtrack,resid_dump, &
   dt_refactor_tol,pre_adapt,pre_max_age,pre_its_ratio,dt_adapt,lin_its_target,dt_hist,step_profile, &
   T_floor,kappa_par,kappa_tq2,tq2_t_start,tq2_dur,dt_tq2,dt_cq,mass_scale_tq2,mass_scale_cq,eta_implicit,spitzer_smooth,eta_implicit_jac,ohmic_eta_implicit,eta_gap_pol,gap_regs,pol_mult_regs,pol_mult,eta_vac_pol,visc_hyper,visc_hyper_pol,dt_tq2_adapt,dt_tq2_max, &
-  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall,sheath_bc,sheath_gamma,sheath_mi_amu
+  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall,sheath_bc,sheath_gamma,sheath_mi_amu,toroidal_flow
 !------------------------------------------------------------------------------
 ! Initialize enviroment
 !---------------------------------------------------------------------------- d--
@@ -432,7 +433,8 @@ spitzer_T_off_2d = spitzer_T_off
 WRITE(*,'(A,F8.3)')' Spitzer temperature offset [eV] (spitzer_T_off; 7.5 = M3D-C1):',spitzer_T_off
 WRITE(*,'(A,F8.4)')' Spitzer resistivity factor (spitzer_fac; 1 = perpendicular, 0.511 = parallel as M3D-C1):',spitzer_fac
 WRITE(*,'(A,L2)')' Smooth Spitzer eta cap (spitzer_smooth): ',spitzer_smooth
-CALL b_sim%setup_mhd(equil, dt, lin_tol, nl_tol, mhd_flag, dens_reg, visc_reg, eta_reg=eta_reg, kappa_reg=kappa_reg, mass_scale=mass_scale_kick, D_reg=D_reg, toroidal_flow = .FALSE.)
+CALL b_sim%setup_mhd(equil, dt, lin_tol, nl_tol, mhd_flag, dens_reg, visc_reg, eta_reg=eta_reg, kappa_reg=kappa_reg, mass_scale=mass_scale_kick, D_reg=D_reg, toroidal_flow = toroidal_flow)
+WRITE(*,'(A,L2)')' Toroidal flow v_phi evolved (toroidal_flow): ',toroidal_flow
 b_sim%mug%ohmic = ohmic_heating
 b_sim%mug%eta_implicit = eta_implicit
 b_sim%mug%eta_implicit_jac = eta_implicit_jac
