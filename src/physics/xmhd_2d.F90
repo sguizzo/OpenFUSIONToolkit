@@ -187,6 +187,8 @@ TYPE, public :: oft_xmhd_2d_sim
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: velx_bc => NULL() !< vel BC flag
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: vely_bc => NULL() !< vel BC flag
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: velz_bc => NULL() !< vel BC flag
+  LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: slip_bc => NULL() !< Free-slip wall DOFs (mugtok_td slip_wall): only the normal (R,Z) velocity is constrained (v.n = 0) and the tangential velocity is free, so the wall exerts no viscous drag (zero tangential stress is the natural condition of the grad(phi).grad(v) viscous term). Not associated = off
+  REAL(r8), ALLOCATABLE :: slip_n(:,:) !< (2,ne) unit wall normal (R,Z) at the slip_bc DOFs (consistent normal: int grad(phi_j) over the MHD cells)
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: T_bc => NULL() !< T BC flag
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: psi_bc => NULL() !< psi BC flag
   LOGICAL, CONTIGUOUS, POINTER, DIMENSION(:) :: by_bc => NULL() !< by BC flag
@@ -807,6 +809,7 @@ DEALLOCATE(basis_vals,basis_grads,n_weights_loc,T_weights_loc,&
 END BLOCK
 IF(oft_debug_print(2))write(*,'(4X,A)')'Applying BCs'
 CALL fem_dirichlet_vec(oft_blagrange,n_weights,n_res,self%parent_sim%n_bc)
+IF(ASSOCIATED(self%parent_sim%slip_bc))CALL xmhd_2d_slip_res(self%parent_sim,vel_weights(1,:),vel_weights(3,:),velx_res,velz_res)
 CALL fem_dirichlet_vec(oft_blagrange,vel_weights(1, :),velx_res,self%parent_sim%velx_bc)
 CALL fem_dirichlet_vec(oft_blagrange,vel_weights(2, :),vely_res,self%parent_sim%vely_bc)
 CALL fem_dirichlet_vec(oft_blagrange,vel_weights(3, :),velz_res,self%parent_sim%velz_bc)
@@ -1445,6 +1448,7 @@ IF (incomp) THEN
 ELSE      
   CALL fem_dirichlet_vec(oft_blagrange,T_weights,T_res,self%parent_sim%T_bc)
 END IF
+IF(ASSOCIATED(self%parent_sim%slip_bc))CALL xmhd_2d_slip_res(self%parent_sim,vel_weights(1,:),vel_weights(3,:),velx_res,velz_res)
 CALL fem_dirichlet_vec(oft_blagrange,vel_weights(1, :),velx_res,self%parent_sim%velx_bc)
 CALL fem_dirichlet_vec(oft_blagrange,vel_weights(2, :),vely_res,self%parent_sim%vely_bc)
 CALL fem_dirichlet_vec(oft_blagrange,vel_weights(3, :),velz_res,self%parent_sim%velz_bc)
@@ -2034,6 +2038,25 @@ end subroutine xmhd_2d_freeze_ohmic
 !---------------------------------------------------------------------------
 !> Compute the approximate Jacobian matrix for the nonlinear function being solved
 !---------------------------------------------------------------------------
+!------------------------------------------------------------------------------
+!> Free-slip wall (slip_bc DOFs): replace the normal component of the poloidal momentum residual by the
+!! normal velocity (so the Newton solve enforces v.n = 0) and keep the tangential component, as xmhd.F90's
+!! vbc='norm' (lag_vbc_tensor): r <- (I - n n^T) r + n (n.v). Called before the Dirichlet velocity BCs.
+!------------------------------------------------------------------------------
+subroutine xmhd_2d_slip_res(sim,vR,vZ,rR,rZ)
+class(oft_xmhd_2d_sim), intent(in) :: sim
+real(r8), intent(in) :: vR(:), vZ(:)
+real(r8), intent(inout) :: rR(:), rZ(:)
+integer(i4) :: j
+real(r8) :: rn, vn
+DO j=1,SIZE(sim%slip_bc)
+  IF(.NOT.sim%slip_bc(j))CYCLE
+  rn = sim%slip_n(1,j)*rR(j) + sim%slip_n(2,j)*rZ(j)
+  vn = sim%slip_n(1,j)*vR(j) + sim%slip_n(2,j)*vZ(j)
+  rR(j) = rR(j) + sim%slip_n(1,j)*(vn - rn)
+  rZ(j) = rZ(j) + sim%slip_n(2,j)*(vn - rn)
+END DO
+end subroutine xmhd_2d_slip_res
 subroutine build_approx_jacobian(self,a)
 class(oft_xmhd_2d_sim), intent(inout) :: self
 class(oft_vector), intent(inout) :: a !< Solution for computing jacobian
@@ -2898,6 +2921,23 @@ DO i=1,mesh%nc
   CALL self%fe_rep%mat_zero_local_rows(jac_loc,self%velx_bc(cell_dofs), 2)
   CALL self%fe_rep%mat_zero_local_rows(jac_loc,self%vely_bc(cell_dofs), 3)
   CALL self%fe_rep%mat_zero_local_rows(jac_loc,self%velz_bc(cell_dofs), 4)
+  IF(ASSOCIATED(self%slip_bc))THEN   ! free-slip rows: project the (R,Z) momentum rows by (I - n n^T); n n^T is added on the diagonal below
+    BLOCK
+    INTEGER(i4) :: jr_s, mf_s
+    REAL(r8) :: nR_s, nZ_s
+    REAL(r8), ALLOCATABLE :: rn_s(:)
+    DO jr_s=1,SIZE(cell_dofs)
+      IF(.NOT.self%slip_bc(cell_dofs(jr_s)))CYCLE
+      nR_s = self%slip_n(1,cell_dofs(jr_s)); nZ_s = self%slip_n(2,cell_dofs(jr_s))
+      DO mf_s=1,self%fe_rep%nfields
+        IF(.NOT.(ASSOCIATED(jac_loc(2,mf_s)%m).AND.ASSOCIATED(jac_loc(4,mf_s)%m)))CYCLE
+        rn_s = nR_s*jac_loc(2,mf_s)%m(jr_s,:) + nZ_s*jac_loc(4,mf_s)%m(jr_s,:)
+        jac_loc(2,mf_s)%m(jr_s,:) = jac_loc(2,mf_s)%m(jr_s,:) - nR_s*rn_s
+        jac_loc(4,mf_s)%m(jr_s,:) = jac_loc(4,mf_s)%m(jr_s,:) - nZ_s*rn_s
+      END DO
+    END DO
+    END BLOCK
+  END IF
   CALL self%fe_rep%mat_zero_local_rows(jac_loc,self%psi_bc(cell_dofs),6)
   CALL self%fe_rep%mat_zero_local_rows(jac_loc,self%by_bc(cell_dofs), 7)
   IF (hyp_on) THEN
@@ -2940,6 +2980,20 @@ CALL fem_dirichlet_diag(oft_blagrange,self%jacobian,self%by_bc,7)
 IF(self%w_ind(1)>0)CALL fem_dirichlet_diag(oft_blagrange,self%jacobian,self%velx_bc,self%w_ind(1))
 IF(self%w_ind(2)>0)CALL fem_dirichlet_diag(oft_blagrange,self%jacobian,self%vely_bc,self%w_ind(2))
 IF(self%w_ind(3)>0)CALL fem_dirichlet_diag(oft_blagrange,self%jacobian,self%velz_bc,self%w_ind(3))
+IF(ASSOCIATED(self%slip_bc))THEN   ! free-slip rows: d(n.v)/dv = n^T in the (R,Z) velocity blocks
+  BLOCK
+  INTEGER(i4) :: js(1), j_s
+  REAL(r8) :: dv(1,1)
+  DO j_s=1,oft_blagrange%ne
+    IF(.NOT.self%slip_bc(j_s))CYCLE
+    js = j_s
+    dv = self%slip_n(1,j_s)**2;                CALL self%jacobian%add_values(js,js,dv,1,1,2,2)
+    dv = self%slip_n(1,j_s)*self%slip_n(2,j_s); CALL self%jacobian%add_values(js,js,dv,1,1,2,4)
+                                                CALL self%jacobian%add_values(js,js,dv,1,1,4,2)
+    dv = self%slip_n(2,j_s)**2;                CALL self%jacobian%add_values(js,js,dv,1,1,4,4)
+  END DO
+  END BLOCK
+END IF
 !
 call self%fe_rep%vec_create(tmp)
 call self%jacobian%assemble(tmp)

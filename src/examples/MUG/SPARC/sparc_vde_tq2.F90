@@ -167,6 +167,7 @@ REAL(r8) :: T_offset = 7.8d0 !< Temperature offset [eV]
 REAL(r8) :: T_wall = -1.d0 !< If > 0: after loading the restart, set T to T_wall [eV] on every pinned temperature DOF (T_bc: all DOFs touched by a non-MHD cell, incl. the plasma-wall interface), i.e. the wall temperature the plasma sees; <= 0 (default): keep the restart file's values. T_offset only sets them on a fresh start (mugtok_seed_fields)
 LOGICAL :: sheath_bc = .FALSE. !< Sheath heat-flux BC for T at the plasma-wall interface instead of a fixed wall temperature: the interface T DOFs float and the conducted heat flux out of the plasma equals (sheath_gamma/2) n T c_s, c_s = sqrt(2 e T/m_i) with m_i = sheath_mi_amu (mugtok_td sheath_bc, add_t_sheath_terms)
 REAL(r8) :: sheath_gamma = 7.d0 !< Sheath heat transmission factor (electrons + ions)
+LOGICAL :: slip_wall = .FALSE. !< Free-slip wall for the plasma flow (mugtok_td slip_wall): only v.n = 0 at the plasma-wall interface, tangential flow free (no wall drag). Default .FALSE. = no-slip, as all runs before 2026-12-03. Not with visc_hyper > 0
 LOGICAL :: toroidal_flow = .FALSE. !< Evolve the toroidal velocity v_phi in the MHD region (setup_mhd toroidal_flow; pinned to 0 outside it). Default .FALSE. = v_phi pinned to 0 everywhere, as in all runs before 2026-12-03
 REAL(r8) :: sheath_mi_amu = 2.014d0 !< Ion mass in the sheath sound speed [amu]: the physical mass, independent of mass_scale
 REAL(r8) :: p_axis_eq, p_axis_nT !< Equilibrium vs. 2*k*n*T pressure on axis [Pa] (diagnostic)
@@ -193,7 +194,7 @@ NAMELIST/sparc_vde_options/rst_start,visc_kick,visc_post,mass_scale_kick,mass_sc
   visc_sol_on_psi,visc_sol_psiN0,visc_sol_dpsiN,drag_rate,fix_F_boundary,ohmic_heating,lu_reanalyze,pre_nlocal,pre_overlap,pre_part,spitzer_fac,lu_package,dt_grow_steps,dt_post,newton_backtrack,resid_dump, &
   dt_refactor_tol,pre_adapt,pre_max_age,pre_its_ratio,dt_adapt,lin_its_target,dt_hist,step_profile, &
   T_floor,kappa_par,kappa_tq2,tq2_t_start,tq2_dur,dt_tq2,dt_cq,mass_scale_tq2,mass_scale_cq,eta_implicit,spitzer_smooth,eta_implicit_jac,ohmic_eta_implicit,eta_gap_pol,gap_regs,pol_mult_regs,pol_mult,eta_vac_pol,visc_hyper,visc_hyper_pol,dt_tq2_adapt,dt_tq2_max, &
-  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall,sheath_bc,sheath_gamma,sheath_mi_amu,toroidal_flow
+  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall,sheath_bc,sheath_gamma,sheath_mi_amu,toroidal_flow,slip_wall
 !------------------------------------------------------------------------------
 ! Initialize enviroment
 !---------------------------------------------------------------------------- d--
@@ -419,6 +420,8 @@ END IF
 WRITE(*,'(A,ES12.4,A)')' Poloidal resistivity of vacuum/gap regions (eta_vac_pol) = ',eta_vac_pol,' Ohm*m (<= 0: fallback 0.1)'
 b_sim%fix_F_boundary = fix_F_boundary
 b_sim%sheath_bc = sheath_bc
+b_sim%slip_wall = slip_wall
+IF(slip_wall)WRITE(*,'(A)')' Free-slip wall (slip_wall): v.n = 0 at the plasma-wall interface, tangential flow free'
 b_sim%sheath_gamma = sheath_gamma
 b_sim%sheath_mi = sheath_mi_amu*proton_mass
 IF(sheath_bc)WRITE(*,'(A,F6.2,A,F7.3,A)')' Sheath heat-flux BC for T at the plasma-wall interface: gamma =',sheath_gamma,', m_i =',sheath_mi_amu,' amu'

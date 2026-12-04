@@ -67,6 +67,7 @@ REAL(r8) :: f_scale_prev = 1.d0 !< FF' scale (tkmr%f_scale) from previous timest
 CLASS(flux_func), POINTER :: I_prev => NULL() !< FF' profile (gs_equil%I) from previous timestep
 LOGICAL :: mhd_plasma = .FALSE. !< True when the plasma (region 1) is evolved with MHD (set by setup_mhd)
 LOGICAL :: fix_F_boundary = .TRUE. !< If true (default; set before setup_mhd), hold F = R B_phi at its initial value on the outer boundary of the mesh (Dirichlet; fixed TF current, as M3D-C1's iconst_bz=1) instead of the natural no-current condition, which conserves the total toroidal flux of the domain
+LOGICAL :: slip_wall = .FALSE. !< Free-slip wall for the plasma flow (set before setup_mhd): at the plasma-wall interface only the normal (R,Z) velocity is held at zero (v.n = 0) and the tangential velocity is free (no viscous wall drag), as xmhd.F90 vbc='norm'; DOFs touched only by non-MHD cells stay pinned. Not with hyper_visc. .FALSE.: no-slip (v = 0)
 LOGICAL :: sheath_bc = .FALSE. !< Sheath heat-flux boundary condition for T at the plasma-wall interface (set before setup_mhd): the interface T DOFs are freed (no longer pinned) and the conducted heat flux out of the plasma is set to the sheath flux, -n chi grad(T).n_out = (sheath_gamma/2) n T c_s(T) |b.n|, c_s = sqrt(2 e T/sheath_mi) (sheath flow along B) (add_t_sheath_terms / add_t_sheath_jac). .FALSE.: fixed T (Dirichlet) on the interface
 REAL(r8) :: sheath_gamma = 7.d0 !< Sheath heat transmission factor (electrons + ions); enters as sheath_gamma/2 because the T equation is per particle of one species (p = 2 n T)
 REAL(r8) :: sheath_mi = 2.014d0*proton_mass !< Ion mass in the sheath sound speed [kg]: the physical ion mass, independent of the mass enhancement
@@ -889,6 +890,52 @@ DO i=1,mesh%nc
     END DO
   END IF
 END DO
+!Free-slip wall: free the velocity on the plasma-wall interface DOFs and constrain only v.n there (xmhd_2d slip_bc / slip_n)
+IF(self%slip_wall)THEN
+  IF(self%hyper_visc)CALL oft_abort('slip_wall with hyper_visc is not supported (the W fields need their own wall condition)', &
+    'setup_mugtok_mhd_td',__FILE__)
+  BLOCK
+  LOGICAL, ALLOCATABLE :: cand(:)
+  REAL(r8), ALLOCATABLE :: bn(:,:)
+  REAL(r8) :: gtmp(3), jac_mat(3,4), jac_det, nb
+  INTEGER(i4) :: m, jr, nslip
+  LOGICAL :: curved
+  ALLOCATE(cand(lag_rep%ne), bn(2,lag_rep%ne)); cand = .FALSE.; bn = 0.d0
+  DO i=1,mesh%nc                                  ! interface DOFs = DOFs of MHD cells that are pinned (also touched by non-MHD cells)
+    IF(.NOT.mhd_flag(mesh%reg(i)))CYCLE
+    CALL lag_rep%ncdofs(i,cell_dofs)
+    DO j=1,SIZE(cell_dofs)
+      IF(mhd_sim%velx_bc(cell_dofs(j)).AND.(.NOT.lag_rep%global%gbe(cell_dofs(j))))cand(cell_dofs(j)) = .TRUE.
+    END DO
+  END DO
+  DO i=1,mesh%nc                                  ! consistent normal: b_j = int_(MHD) grad(phi_j) dA = boundary integral of phi_j n_out
+    IF(.NOT.mhd_flag(mesh%reg(i)))CYCLE
+    CALL lag_rep%ncdofs(i,cell_dofs)
+    IF(.NOT.ANY(cand(cell_dofs)))CYCLE
+    curved = cell_is_curved(mesh,i)
+    DO m=1,lag_rep%quad%np
+      IF(curved.OR.(m==1))CALL mesh%jacobian(i,lag_rep%quad%pts(:,m),jac_mat,jac_det)
+      DO jr=1,SIZE(cell_dofs)
+        IF(.NOT.cand(cell_dofs(jr)))CYCLE
+        CALL oft_blag_geval(lag_rep,i,jr,lag_rep%quad%pts(:,m),gtmp,jac_mat)
+        bn(:,cell_dofs(jr)) = bn(:,cell_dofs(jr)) + gtmp(1:2)*jac_det*lag_rep%quad%wts(m)
+      END DO
+    END DO
+  END DO
+  ALLOCATE(mhd_sim%slip_bc(lag_rep%ne), mhd_sim%slip_n(2,lag_rep%ne)); mhd_sim%slip_bc = .FALSE.; mhd_sim%slip_n = 0.d0
+  nslip = 0
+  DO j=1,lag_rep%ne
+    IF(.NOT.cand(j))CYCLE
+    nb = SQRT(SUM(bn(:,j)**2))
+    IF(nb <= 0.d0)CYCLE                           ! no defined normal: stays no-slip
+    mhd_sim%slip_bc(j) = .TRUE.; mhd_sim%slip_n(:,j) = bn(:,j)/nb
+    mhd_sim%velx_bc(j) = .FALSE.; mhd_sim%velz_bc(j) = .FALSE.
+    nslip = nslip + 1
+  END DO
+  WRITE(*,'(A,I8,A,I8,A)')' Free-slip wall (slip_wall): ',nslip,' interface velocity DOFs with v.n = 0 (of ',COUNT(cand),' candidates)'
+  DEALLOCATE(cand, bn)
+  END BLOCK
+END IF
 !With the sheath heat-flux BC, T is free on every DOF of an MHD cell (incl. the interface with the
 !non-MHD regions); only DOFs touched by non-MHD cells alone stay pinned (they no longer enter the plasma T rows)
 IF(self%sheath_bc .AND. evolve_temp)THEN
