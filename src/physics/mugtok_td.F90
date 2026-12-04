@@ -104,6 +104,8 @@ LOGICAL :: resid_dump = .FALSE. !< If true, write the Newton residual F(u)-rhs o
 INTEGER(i4) :: n_resid_dumps = 0 !< Residual dumps written so far
 LOGICAL :: resid_xdmf_ready = .FALSE. !< mugtok_resid XDMF output initialized
 TYPE(xdmf_plot_file) :: resid_xdmf !< XDMF output for the residual dumps
+LOGICAL :: force_xdmf_ready = .FALSE. !< mugtok_force XDMF output (force_split diagnostic) initialized
+TYPE(xdmf_plot_file) :: force_xdmf !< XDMF output for the force_split diagnostic (force_split/)
 LOGICAL :: use_full_lu = .FALSE. !< In MHD-plasma mode, use a complete LU of the coupled Jacobian instead of per-field block-Jacobi (better linear convergence in the stiff near-ideal regime, but much higher memory). Set before calling setup_mhd.
 INTEGER(i4) :: pre_nlocal = 0 !< If > 0: spatial block-Jacobi preconditioner instead of the LU of the whole Jacobian: the Jacobian graph is split into pre_nlocal subdomains (METIS) and each is factorized with its own LU, the coupling between subdomains being dropped (takes precedence over use_full_lu; 0 = off). Set before calling setup_mhd
 LOGICAL :: pre_overlap = .FALSE. !< With pre_nlocal > 0: extend each subdomain by one layer of neighbouring unknowns (additive Schwarz, oft_bjprecond loverlap)
@@ -133,6 +135,10 @@ contains
     procedure :: set_coils => mugtok_set_coil_currents
     !> Plot from rst files
     procedure :: plot => mugtok_td_plot
+    !> Diagnostic: build the step RHS from the current state (the old time level of force_split)
+    procedure :: force_rhs => mugtok_force_rhs
+    !> Diagnostic: split the momentum residual of the current state against the stored RHS into its terms
+    procedure :: force_split => mugtok_force_split
 END TYPE oft_mugtok_td
 
 !---------------------------------------------------------
@@ -3009,6 +3015,135 @@ self%n_resid_dumps = self%n_resid_dumps + 1
 WRITE(*,'(A,I3,A,ES12.4,A,ES12.4)')' Residual dump',self%n_resid_dumps,' (mugtok_resid): t =',time,'  |F| =',fnorm
 CALL mugtok_pre_check(self)
 END SUBROUTINE mugtok_dump_residual
+!---------------------------------------------------------------------------------
+!> DIAGNOSTIC (force_split, 2026-12-04): build self%rhs from the current state self%u, exactly as
+!! step_mugtok_td does at the start of a step (old time level). Call with the state of restart k-1
+!! loaded (and its coil currents set), then load restart k and call mugtok_force_split.
+!---------------------------------------------------------------------------------
+SUBROUTINE mugtok_force_rhs(self)
+CLASS(oft_mugtok_td), target, INTENT(inout) :: self
+current_sim=>self
+CALL apply_rhs_mugtok(self%nlfun,self%u,self%rhs)
+END SUBROUTINE mugtok_force_rhs
+!---------------------------------------------------------------------------------
+!> DIAGNOSTIC (force_split, 2026-12-04): split MUG's own weak-form momentum residual at the converged
+!! state self%u (restart k), against self%rhs from restart k-1 (mugtok_force_rhs), into its terms,
+!! by re-evaluating the nonlinear function with single terms switched off (the residual is linear in
+!! each of them). Rows of the R (field 2) and Z (field 4) momentum equations, written to the XDMF
+!! group "mugtok_force" in force_split/ (one time step per call):
+!!   Fr_full   F(u)-rhs (the Newton residual of the accepted step, ~nl_tol)
+!!   Fr_visc   F(u) - F(u; nu = 0): shear + bulk viscosity incl. density-weight and hoop terms
+!!   Fr_conv   F(u) - F(u; drop_convection): (v.grad)v
+!!   Fr_time   mass rows of u minus those of the old state: int phi (v - v_old) R dA
+!!   Fr_swall  free-slip wall Maxwell-stress term (add_v_slip_wall_terms; 0 with no-slip)
+!!   Fr_rest   Fr_full - visc - conv - time: everything else = Maxwell stress (J x B, incl. Fr_swall)
+!!             + pressure gradient (+ drag, hyperviscosity if on)
+!!   W_mass    mass rows of v = 1: int phi R dA (vertex weights of P2 are 0: integrate, do not divide)
+!! with r = R or Z. Rows are dt*int phi f/(m_i n) R dA (momentum per unit mass); Dirichlet rows are the BC
+!! rows. Also written: the state n, T, VR, VZ, total psi (plasma + coil) and F. Every term except Fr_full
+!! is evaluated with the residual's sign convention (+ = it decelerates +v), as in the weak form.
+!---------------------------------------------------------------------------------
+SUBROUTINE mugtok_force_split(self, time, dt)
+CLASS(oft_mugtok_td), target, INTENT(inout) :: self
+REAL(r8), INTENT(in) :: time !< Time of the state self%u
+REAL(r8), INTENT(in) :: dt !< Time step that produced self%u (from its restart file)
+CLASS(oft_vector), POINTER :: full, wrk, tvis, tcon, ttim, tsw, tw, uone
+REAL(r8), POINTER :: vals(:), vals2(:)
+REAL(r8), ALLOCATABLE :: nu_save(:), nun_save(:)
+LOGICAL :: dc_save
+INTEGER(i4) :: k, f
+CHARACTER(LEN=2), PARAMETER :: cn(2) = ['VR','VZ']
+INTEGER(i4), PARAMETER :: vf(2) = [2,4]
+REAL(r8) :: fnorm
+current_sim=>self
+NULLIFY(full, wrk, tvis, tcon, ttim, tsw, tw, uone, vals, vals2)
+CALL self%u%new(full); CALL self%u%new(wrk); CALL self%u%new(tvis); CALL self%u%new(tcon)
+CALL self%u%new(ttim); CALL self%u%new(tsw); CALL self%u%new(tw); CALL self%u%new(uone)
+CALL full%set(0.d0); CALL wrk%set(0.d0); CALL tvis%set(0.d0); CALL tcon%set(0.d0)
+CALL ttim%set(0.d0); CALL tsw%set(0.d0); CALL tw%set(0.d0); CALL uone%set(0.d0)
+self%nlfun%dt = dt
+!---Full residual
+CALL self%nlfun%apply(self%u,full)
+CALL full%add(1.d0,-1.d0,self%rhs)
+fnorm = SQRT(full%dot(full))
+!---Viscosity off (nu and the dynamic nu*n; visc_sol_mult multiplies nu, so it goes too)
+ALLOCATE(nu_save(SIZE(self%mug%nu))); nu_save = self%mug%nu; self%mug%nu = 0.d0
+IF(ALLOCATED(self%mug%nu_n))THEN
+  ALLOCATE(nun_save(SIZE(self%mug%nu_n))); nun_save = self%mug%nu_n; self%mug%nu_n = 0.d0
+END IF
+CALL self%nlfun%apply(self%u,wrk)
+CALL wrk%add(1.d0,-1.d0,self%rhs)
+CALL tvis%add(0.d0,1.d0,full); CALL tvis%add(1.d0,-1.d0,wrk)
+self%mug%nu = nu_save
+IF(ALLOCATED(nun_save)) self%mug%nu_n = nun_save
+!---Convection off
+dc_save = self%mug%drop_convection; self%mug%drop_convection = .TRUE.
+CALL self%nlfun%apply(self%u,wrk)
+CALL wrk%add(1.d0,-1.d0,self%rhs)
+CALL tcon%add(0.d0,1.d0,full); CALL tcon%add(1.d0,-1.d0,wrk)
+self%mug%drop_convection = dc_save
+!---Time-derivative (mass) rows: MUG operator at dt = 0 on the new state, minus the RHS (the same on the old state)
+IF(self%mhd_plasma) CALL mugtok_refresh_bounds(self, self%u)
+self%mug%nlfun%dt = 0.d0
+CALL ttim%set(0.d0)
+CALL self%mug%nlfun%apply_real(self%u,ttim)
+CALL ttim%add(1.d0,-1.d0,self%rhs)
+!---Mass weights int phi R dA: mass rows of v = 1
+CALL uone%add(0.d0,1.d0,self%u)
+DO k=1,2
+  CALL uone%get_local(vals,vf(k)); vals = 1.d0; CALL uone%restore_local(vals,vf(k)); DEALLOCATE(vals)
+END DO
+CALL tw%set(0.d0)
+CALL self%mug%nlfun%apply_real(uone,tw)
+self%mug%nlfun%dt = dt
+!---Free-slip wall Maxwell-stress term on its own
+CALL tsw%set(0.d0)
+CALL add_v_slip_wall_terms(self%nlfun, self%u, tsw, dt)
+!---Output
+IF(.NOT.self%force_xdmf_ready)THEN
+  CALL self%force_xdmf%setup("mugtok_force","force_split/")
+  CALL mesh%setup_io(self%force_xdmf,lag_rep%order)
+  self%force_xdmf_ready = .TRUE.
+END IF
+CALL self%force_xdmf%add_timestep(time)
+DO k=1,2
+  f = vf(k)
+  CALL save_row(full, 'F'//cn(k)//'_full')
+  CALL save_row(tvis, 'F'//cn(k)//'_visc')
+  CALL save_row(tcon, 'F'//cn(k)//'_conv')
+  CALL save_row(ttim, 'F'//cn(k)//'_time')
+  CALL save_row(tsw, 'F'//cn(k)//'_swall')
+  CALL save_row(tw, 'W'//cn(k)//'_mass')
+  CALL full%get_local(vals,f); CALL tvis%get_local(vals2,f); vals = vals - vals2; DEALLOCATE(vals2)
+  CALL tcon%get_local(vals2,f); vals = vals - vals2; DEALLOCATE(vals2)
+  CALL ttim%get_local(vals2,f); vals = vals - vals2; DEALLOCATE(vals2)
+  IF(SIZE(vals) == lag_rep%ne)CALL mesh%save_vertex_scalar(vals,self%force_xdmf,'F'//cn(k)//'_rest')
+  DEALLOCATE(vals)
+  CALL save_row(self%u, cn(k))
+END DO
+f = 1; CALL save_row(self%u, 'n')
+f = 5; CALL save_row(self%u, 'T')
+f = 7; CALL save_row(self%u, 'F')
+CALL self%u%get_local(vals,6); CALL self%mug%psi_vac%get_local(vals2); vals = vals + vals2
+IF(SIZE(vals) == lag_rep%ne)CALL mesh%save_vertex_scalar(vals,self%force_xdmf,'psi_tot')
+DEALLOCATE(vals, vals2)
+WRITE(*,'(A,ES14.6,A,ES12.4,A,ES12.4,A,ES12.4,A,ES12.4)')' force_split: t =',time,'  dt =',dt,'  |F_full| =',fnorm, &
+  '  |visc| =',SQRT(tvis%dot(tvis)),'  |time| =',SQRT(ttim%dot(ttim))
+CALL full%delete(); CALL wrk%delete(); CALL tvis%delete(); CALL tcon%delete()
+CALL ttim%delete(); CALL tsw%delete(); CALL tw%delete(); CALL uone%delete()
+DEALLOCATE(full, wrk, tvis, tcon, ttim, tsw, tw, uone, nu_save)
+IF(ALLOCATED(nun_save)) DEALLOCATE(nun_save)
+CONTAINS
+SUBROUTINE save_row(v, nm)
+CLASS(oft_vector), INTENT(inout) :: v
+CHARACTER(LEN=*), INTENT(in) :: nm
+REAL(r8), POINTER :: x(:)
+NULLIFY(x)
+CALL v%get_local(x,f)
+IF(SIZE(x) == lag_rep%ne)CALL mesh%save_vertex_scalar(x,self%force_xdmf,TRIM(nm))
+DEALLOCATE(x)
+END SUBROUTINE save_row
+END SUBROUTINE mugtok_force_split
 !---------------------------------------------------------------------------------
 !> DIAGNOSTIC (2026-12-03, with resid_dump; at most 4 per run): split a failed linear solve into
 !! preconditioner (LU) error and approximate-Jacobian error. For the residual r = F(u)-rhs at the

@@ -154,6 +154,9 @@ LOGICAL :: step_profile = .FALSE. !< Print a per-step profile of wall and CPU ti
 LOGICAL :: newton_backtrack = .FALSE. !< Turn on backtracking (step halving while |F| grows) in the Newton solver; mugtok_td switches it off by default
 LOGICAL :: resid_dump = .FALSE. !< Write the Newton residual of failed Newton attempts to the XDMF group mugtok_resid (oft_mugtok_td%resid_dump; at most 8)
 INTEGER(i4) :: n_clean = 0 !< Consecutive steps without a retry (for dt_grow_steps)
+INTEGER(i4) :: force_split_rst(64) = 0 !< DIAGNOSTIC: if force_split_rst(1) > 0, set up as usual, then for each listed restart index k (up to the first 0) split the momentum residual of step k (restart k against restart k-1) into its terms (oft_mugtok_td%force_split; XDMF group mugtok_force in force_split/) and stop; no time stepping. Needs mugtok_{k-1} and mugtok_k.rst in the case folder
+INTEGER(i4) :: fs_j !< Loop index over force_split_rst
+REAL(r8) :: fs_t0 !< force_split: time of restart k-1
 LOGICAL :: plot_only = .FALSE. !< If true, set up as usual, then only convert the mugtok_*.rst files in the current folder to XDMF output (no time stepping, no new restart files)
 INTEGER(i4) :: pre_freq = 1 !< Post-kick only: rebuild the approximate Jacobian/refactor the preconditioner every pre_freq steps (see oft_mugtok_td%pre_freq); pre-kick and kick phases always rebuild every step
 REAL(r8) :: kappa_par = 1.542d26 !< Parallel (field-aligned) thermal conductivity kappa=chi*n [1/(m s)], held fixed for the whole run by setting chi_par_mult=kappa_par/kappa(1) in each phase (set in oft.in group sparc_vde_options; applied at the phase setup, so also on a restart)
@@ -194,7 +197,7 @@ NAMELIST/sparc_vde_options/rst_start,visc_kick,visc_post,mass_scale_kick,mass_sc
   visc_sol_on_psi,visc_sol_psiN0,visc_sol_dpsiN,drag_rate,fix_F_boundary,ohmic_heating,lu_reanalyze,pre_nlocal,pre_overlap,pre_part,spitzer_fac,lu_package,dt_grow_steps,dt_post,newton_backtrack,resid_dump, &
   dt_refactor_tol,pre_adapt,pre_max_age,pre_its_ratio,dt_adapt,lin_its_target,dt_hist,step_profile, &
   T_floor,kappa_par,kappa_tq2,tq2_t_start,tq2_dur,dt_tq2,dt_cq,mass_scale_tq2,mass_scale_cq,eta_implicit,spitzer_smooth,eta_implicit_jac,ohmic_eta_implicit,eta_gap_pol,gap_regs,pol_mult_regs,pol_mult,eta_vac_pol,visc_hyper,visc_hyper_pol,dt_tq2_adapt,dt_tq2_max, &
-  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall,sheath_bc,sheath_gamma,sheath_mi_amu,toroidal_flow,slip_wall
+  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall,sheath_bc,sheath_gamma,sheath_mi_amu,toroidal_flow,slip_wall,force_split_rst
 !------------------------------------------------------------------------------
 ! Initialize enviroment
 !---------------------------------------------------------------------------- d--
@@ -350,7 +353,7 @@ equil%device => machine
 b_sim%pm = pm               ! solver progress output (copied to oft_env%pm in setup_mhd)
 b_sim%hyper_visc = (visc_hyper > 0.d0) ! auxiliary W fields are created in setup_mhd
 b_sim%hyper_visc_pol = visc_hyper_pol
-b_sim%save_rst = .NOT.plot_only ! optional; default off (off in plot-only mode so setup doesn't overwrite mugtok_00000.rst)
+b_sim%save_rst = .NOT.(plot_only .OR. force_split_rst(1) > 0) ! off in plot-only and force_split modes so setup does not overwrite mugtok_00000.rst
 b_sim%rst_freq = 1
 ! Use a complete LU of the coupled Jacobian (keeps the psi-velocity coupling that
 ! per-field block-Jacobi drops). Needed for good linear convergence in the stiff,
@@ -557,6 +560,50 @@ END IF
 ! (range set by rst_start/rst_end in the mugtok_plot_options group)
 IF(plot_only)THEN
   CALL b_sim%plot()
+  CALL oft_finalize()
+END IF
+
+! DIAGNOSTIC force_split: for each listed step k, MUG's weak-form momentum residual of restart k against
+! restart k-1, split into viscous / convective / time-derivative / remaining (Maxwell + pressure) terms.
+! Plasma parameters as in the time loop below (post-kick viscosity; ion mass of the phase at t_{k-1})
+IF(force_split_rst(1) > 0)THEN
+  IF(mass_scale_tq2 <= 0.d0) mass_scale_tq2 = mass_scale_post
+  IF(mass_scale_cq <= 0.d0) mass_scale_cq = mass_scale_post
+  IF(tq2_t_start <= 0.d0) CALL oft_abort('force_split needs tq2_t_start > 0 to pick the phase mass','sparc_vde_tq2',__FILE__)
+  b_sim%mug%nu(1) = visc_post
+  IF(visc_dynamic) b_sim%mug%nu_n(1) = visc_post*visc_nref
+  IF(b_sim%hyper_visc)THEN
+    b_sim%mug%nu4(1) = visc_hyper
+    IF(visc_dynamic) b_sim%mug%nu4_n(1) = visc_hyper*visc_nref
+    WRITE(*,*)'force_split: hyperviscosity is on; it is NOT split out (it stays in F*_rest)'
+  END IF
+  b_sim%mug%visc_sol_mult = visc_sol_mult
+  b_sim%mug%drag_rate = drag_rate
+  DO fs_j=1,SIZE(force_split_rst)
+    IF(force_split_rst(fs_j) <= 0) EXIT
+    !---Old time level: restart k-1 with its coil currents, then the step RHS from it
+    CALL b_sim%restart(force_split_rst(fs_j)-1, fs_t0, dt_rst)
+    IF(coil_tab_nt > 0)THEN
+      CALL coil_interp(fs_t0, coil_currs_fixed); CALL b_sim%set_coils(coil_currs_fixed)
+    END IF
+    IF(fs_t0 < tq2_t_start*(1.d0-1.d-12))THEN
+      b_sim%mug%m_i(1) = m_i_plasma*mass_scale_post
+    ELSE IF(fs_t0 < tq2_t_start+tq2_dur)THEN
+      b_sim%mug%m_i(1) = m_i_plasma*mass_scale_tq2
+    ELSE
+      b_sim%mug%m_i(1) = m_i_plasma*mass_scale_cq
+    END IF
+    b_sim%mug%evolve_pressure = (fs_t0 < tq2_t_start+tq2_dur) .OR. evolve_pressure_cq
+    CALL b_sim%force_rhs()
+    !---New time level: restart k (its dt is the step's dt)
+    CALL b_sim%restart(force_split_rst(fs_j), t, dt_rst)
+    IF(coil_tab_nt > 0)THEN
+      CALL coil_interp(t, coil_currs_fixed); CALL b_sim%set_coils(coil_currs_fixed)
+    END IF
+    WRITE(*,'(A,I6,A,ES14.6,A,ES14.6,A,ES12.4,A,ES12.4)')' force_split: step',force_split_rst(fs_j),'  t_old =',fs_t0, &
+      '  t =',t,'  t - t_old =',t-fs_t0,'  dt(rst) =',dt_rst
+    CALL b_sim%force_split(t, dt_rst)
+  END DO
   CALL oft_finalize()
 END IF
 
