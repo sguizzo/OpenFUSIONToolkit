@@ -154,6 +154,10 @@ LOGICAL :: step_profile = .FALSE. !< Print a per-step profile of wall and CPU ti
 LOGICAL :: newton_backtrack = .FALSE. !< Turn on backtracking (step halving while |F| grows) in the Newton solver; mugtok_td switches it off by default
 LOGICAL :: resid_dump = .FALSE. !< Write the Newton residual of failed Newton attempts to the XDMF group mugtok_resid (oft_mugtok_td%resid_dump; at most 8)
 INTEGER(i4) :: n_clean = 0 !< Consecutive steps without a retry (for dt_grow_steps)
+REAL(r8) :: rad_sink_T0 = 10.d0 !< Radiation-like sink (xmhd_2d rad_tau/rad_T0/rad_dT): temperature [eV] that plasma hotter than this is cooled towards, dT/dt = -smax(T - rad_sink_T0)/tau (one-sided: colder plasma, e.g. the SOL, is left alone). Applied in the whole MHD region
+REAL(r8) :: rad_sink_dT = 1.d0 !< Width [eV] of the smooth max in the radiation-like sink
+REAL(r8) :: rad_sink_tau_tq = -1.d0 !< Radiation-like sink timescale [s] in the quench phase (3), e.g. 1e-4 to 5e-4 for a radiative TQ in place of a large kappa_tq2; <= 0: off
+REAL(r8) :: rad_sink_tau_cq = -1.d0 !< Radiation-like sink timescale [s] in the current-quench phase (4), e.g. to hold the core near rad_sink_T0 with ohmic heating on; <= 0: off
 INTEGER(i4) :: force_split_rst(64) = 0 !< DIAGNOSTIC: if force_split_rst(1) > 0, set up as usual, then for each listed restart index k (up to the first 0) split the momentum residual of step k (restart k against restart k-1) into its terms (oft_mugtok_td%force_split; XDMF group mugtok_force in force_split/) and stop; no time stepping. Needs mugtok_{k-1} and mugtok_k.rst in the case folder
 INTEGER(i4) :: fs_j !< Loop index over force_split_rst
 REAL(r8) :: fs_t0 !< force_split: time of restart k-1
@@ -198,7 +202,7 @@ NAMELIST/sparc_vde_options/rst_start,visc_kick,visc_post,mass_scale_kick,mass_sc
   visc_sol_on_psi,visc_sol_psiN0,visc_sol_dpsiN,drag_rate,fix_F_boundary,ohmic_heating,lu_reanalyze,pre_nlocal,pre_overlap,pre_part,spitzer_fac,lu_package,dt_grow_steps,dt_post,newton_backtrack,resid_dump, &
   dt_refactor_tol,pre_adapt,pre_max_age,pre_its_ratio,dt_adapt,lin_its_target,dt_hist,step_profile, &
   T_floor,kappa_par,kappa_tq2,tq2_t_start,tq2_dur,dt_tq2,dt_cq,mass_scale_tq2,mass_scale_cq,eta_implicit,spitzer_smooth,eta_implicit_jac,ohmic_eta_implicit,eta_gap_pol,gap_regs,pol_mult_regs,pol_mult,eta_vac_pol,visc_hyper,visc_hyper_pol,dt_tq2_adapt,dt_tq2_max, &
-  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall,sheath_bc,sheath_gamma,sheath_mi_amu,toroidal_flow,slip_wall,slip_corner_deg,force_split_rst
+  F0_vac,n_offset,T_offset,T_scale,kappa_sol,kappa_sol_psiN0,kappa_sol_dpsiN,evolve_pressure_cq,spitzer_T_off,coil_file,T_wall,sheath_bc,sheath_gamma,sheath_mi_amu,toroidal_flow,slip_wall,slip_corner_deg,force_split_rst,rad_sink_T0,rad_sink_dT,rad_sink_tau_tq,rad_sink_tau_cq
 !------------------------------------------------------------------------------
 ! Initialize enviroment
 !---------------------------------------------------------------------------- d--
@@ -699,6 +703,12 @@ DO i=rst_start+1,nstep_total
       b_sim%dt_max = dt_cq
     END SELECT
     b_sim%mug%chi_par_mult = kappa_par/b_sim%mug%kappa(1) ! keep kappa_par fixed
+    !---Radiation-like sink (off unless rad_sink_tau_tq / rad_sink_tau_cq > 0 for this phase)
+    b_sim%mug%rad_T0 = rad_sink_T0; b_sim%mug%rad_dT = rad_sink_dT; b_sim%mug%rad_tau = -1.d0
+    IF(kick_phase == 3) b_sim%mug%rad_tau = rad_sink_tau_tq
+    IF(kick_phase == 4) b_sim%mug%rad_tau = rad_sink_tau_cq
+    IF(b_sim%mug%rad_tau > 0.d0) WRITE(*,'(A,ES12.4,A,F8.2,A,F6.2,A)')'   radiation-like sink on: tau =',b_sim%mug%rad_tau, &
+      ' s, T0 =',b_sim%mug%rad_T0,' eV (width',b_sim%mug%rad_dT,' eV)'
     IF(visc_dynamic) b_sim%mug%nu_n(1) = b_sim%mug%nu(1)*visc_nref ! nu = nu(1)*visc_nref/n
     dt_stop_ref = dt
     kick_phase_prev = kick_phase

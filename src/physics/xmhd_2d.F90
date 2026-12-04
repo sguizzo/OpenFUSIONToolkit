@@ -155,6 +155,9 @@ TYPE, public :: oft_xmhd_2d_sim
   PROCEDURE(xmhd_2d_sink_func), POINTER, NOPASS :: sink_func => NULL() !< Optional closure testing whether the temperature sink term should be applied at a point; evaluated pointwise at each quadrature point (compressible only)
   REAL(r8) :: T_sink = -1.d0 !< Temperature the sink term relaxes towards where `sink_func` returns true, dT/dt = -(T-T_sink)/tau_sink. Only meaningful when `tau_sink>0`
   REAL(r8) :: tau_sink = -1.d0 !< Relaxation timescale for the temperature sink term. The sink term is disabled unless explicitly set to a positive value
+  REAL(r8) :: rad_tau = -1.d0 !< One-sided radiation-like sink (crude radiation model, e.g. for a radiative thermal quench): dT/dt = -smax(T - rad_T0)/rad_tau, smax(x) = (x + sqrt(x^2 + rad_dT^2))/2, so it only cools plasma hotter than ~rad_T0 and leaves colder plasma (e.g. the SOL) essentially untouched. Applied in the whole MHD region, independent of sink_func. <= 0 disables (default)
+  REAL(r8) :: rad_T0 = 10.d0 !< Temperature [eV] the radiation-like sink relaxes hot plasma towards (see rad_tau)
+  REAL(r8) :: rad_dT = 1.d0 !< Width [eV] of the smooth max in the radiation-like sink (see rad_tau); cooling rate at T = rad_T0 is rad_dT/(2 rad_tau)
   REAL(r8) :: T_floor = -1.d0 !< Temperature floor [eV], per-cell scheme of the 3D xmhd.F90 (temp_floor): (1) every term except the dT/dt mass term uses max(T,T_floor); (2) cells where T < T_floor at any quadrature point are flagged (T_floor_flag = max (T_floor-T)/T_floor); at each step start the per-cell source T_floor_src = max(T_floor_src/2, min(2,flag)) (dropped below 1e-2) adds heating dT/dt = +T_floor_src*T_floor/(4 dt) in that cell (explicit, no Jacobian term). <= 0 disables; compressible, evolved T only
   REAL(r8) :: p_floor_T = -1.d0 !< Momentum-only pressure floor [eV]: the pressure force in the momentum equation uses p_m = 2 n k T_m with T_m = smooth max(T, p_floor_T) (so grad p_m = 2k (T_m grad n + s grad T), s = dT_m/dT in [0,1]); the temperature equation is unchanged. <= 0 disables
   REAL(r8) :: p_floor_dT = 1.d0 !< Width [eV] of the smooth max for p_floor_T: T_m = (T + p_floor_T + sqrt((T-p_floor_T)^2 + p_floor_dT^2))/2
@@ -941,7 +944,7 @@ INTEGER(i4) :: k,m,jr
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: cell_dofs, cell_dofs_p
 REAL(r8) :: n,vel(3),T,psi,by,dT(3),dn(3),dpsi(3),dpsi_0(3),dby(3),T_eta_val,n_eta_val,psi_dt
 REAL(r8) :: dvel(3,3),div_vel,jac_mat(3,4),jac_det,int_factor,btmp(3),tmp1(3),coords(3),kappa_T(3,3)
-REAL(r8) :: sink_term, T_mass, q_ohm, dby_ohm(3), heat_ohm, n_ohm, eta_ohm(2)
+REAL(r8) :: sink_term, T_mass, q_ohm, dby_ohm(3), heat_ohm, n_ohm, eta_ohm(2), xrad, qrad
 REAL(r8) :: nu4q, rfac, Wv(3), dW(3,3), Tm, sm, qpf
 REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: W_weights_loc, resW_loc
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: basis_vals,basis_vals_p,T_weights_loc,n_weights_loc,psi_weights_loc,by_weights_loc
@@ -950,7 +953,7 @@ REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: vel_weights_loc,basis_grads, basis_grad
 !$omp parallel private(k,m,jr,curved,coords,cell_dofs,cell_dofs_p,basis_vals,basis_grads, basis_vals_p, basis_grads_p, T_weights_loc, &
 !$omp n_weights_loc,psi_weights_loc, by_weights_loc,vel_weights_loc,res_loc,jac_mat, &
 !$omp jac_det,int_factor,T,n,psi,by,vel,dT,dn,dpsi,dpsi_0,dby,dvel,div_vel,btmp, tmp1, kappa_T, &
-!$omp T_eta_loc,T_eta_val,n_eta_loc,n_eta_val, sink_term, T_mass, psi_n_loc, psi_dt, &
+!$omp T_eta_loc,T_eta_val,n_eta_loc,n_eta_val, sink_term, T_mass, psi_n_loc, psi_dt, xrad, qrad, &
 !$omp ohm_q_loc, ohm_by_loc, q_ohm, dby_ohm, heat_ohm, n_ohm, eta_ohm, &
 !$omp nu4q, rfac, Wv, dW, W_weights_loc, resW_loc, Tm, sm, qpf, &
 !$omp chi, par_mult, m_i, eta, nu, nu1, nu2, T_visc, visc_fac, psiN_visc, gamma, D_diff) reduction(+:diag_vals)
@@ -1087,6 +1090,11 @@ DO i=1,mesh%nc
       IF (self%parent_sim%sink_func(coords, psi)) THEN
         sink_term = (T-self%parent_sim%T_sink)/(self%parent_sim%tau_sink*(gamma-1.d0))
       END IF
+    END IF
+    !---One-sided radiation-like sink (rad_tau > 0): dT/dt = -smax(T - rad_T0)/rad_tau in the whole MHD region
+    IF ((.NOT.incomp) .AND. (self%parent_sim%rad_tau>0.d0)) THEN
+      xrad = T - self%parent_sim%rad_T0; qrad = SQRT(xrad*xrad + self%parent_sim%rad_dT**2)
+      sink_term = sink_term + 0.5d0*(xrad + qrad)/(self%parent_sim%rad_tau*(gamma-1.d0))
     END IF
     !---Temperature floor (per-cell scheme of xmhd.F90): flag the cell, use max(T,T_floor) in every
     !   term except the dT/dt mass term (T_mass), and add this step's per-cell heating source
@@ -2135,7 +2143,7 @@ INTEGER(i4), POINTER, DIMENSION(:) :: cell_dofs, cell_dofs_p
 REAL(r8) :: n,vel(3),T,psi,by,dT(3),dn(3),dpsi(3),dby(3),dvel(3,3),div_vel
 REAL(r8) :: jac_mat(3,4),jac_det,int_factor,btmp(3),tmp1(3),tmp2(3),tmp3(3),coords(3),kappa_T(3,3)
 REAL(r8) :: dT_dpsi, deta_dT(2), r_geo, d6_eta, d7_eta, T_eta_val, n_eta_val, psi_dt
-REAL(r8) :: sink_term, dsink_dT, visc_row(3)
+REAL(r8) :: sink_term, dsink_dT, visc_row(3), xrad, qrad
 REAL(r8) :: q_ohm, dby_ohm(3), n_ohm, eta_ohm(2), deta_ohm(2), dheat_dT
 REAL(r8) :: nu4q, rfac, Tm, sm, dsm, qpf
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: basis_vals, basis_vals_p,n_weights_loc,T_weights_loc
@@ -2147,7 +2155,7 @@ type(oft_local_mat), allocatable, dimension(:,:) :: jac_loc
 !$omp parallel private(ik, k, l, m,jr,jc,curved,coords,cell_dofs,cell_dofs_p,basis_vals,basis_vals_p,basis_grads,basis_grads_p,T_weights_loc, &
 !$omp n_weights_loc,psi_weights_loc, by_weights_loc,vel_weights_loc,res_loc,jac_mat, &
 !$omp jac_det,int_factor,T,n,psi,by,vel,dT,dn,dpsi,dby,dvel,div_vel,btmp,tmp1,tmp2,tmp3,kappa_T, iloc, jac_loc, &
-!$omp dT_dpsi,deta_dT,r_geo,d6_eta,d7_eta,T_eta_loc,T_eta_val,n_eta_loc,n_eta_val, sink_term, dsink_dT, psi_n_loc, psi_dt, &
+!$omp dT_dpsi,deta_dT,r_geo,d6_eta,d7_eta,T_eta_loc,T_eta_val,n_eta_loc,n_eta_val, sink_term, dsink_dT, psi_n_loc, psi_dt, xrad, qrad, &
 !$omp ohm_q_loc, ohm_by_loc, q_ohm, dby_ohm, n_ohm, eta_ohm, deta_ohm, dheat_dT, &
 !$omp nu4q, rfac, Tm, sm, dsm, qpf, &
 !$omp chi, par_mult, m_i, eta, nu, nu1, nu2, visc_row, T_visc, visc_fac, psiN_visc, gamma, D_diff) reduction(+:diag_vals)
@@ -2281,6 +2289,12 @@ DO i=1,mesh%nc
         sink_term = (T-self%T_sink)/(self%tau_sink*(gamma-1.d0))
         dsink_dT = 1.d0/(self%tau_sink*(gamma-1.d0))
       END IF
+    END IF
+    !---One-sided radiation-like sink, matching nlfun_apply
+    IF ((.NOT.incomp) .AND. (self%rad_tau>0.d0)) THEN
+      xrad = T - self%rad_T0; qrad = SQRT(xrad*xrad + self%rad_dT**2)
+      sink_term = sink_term + 0.5d0*(xrad + qrad)/(self%rad_tau*(gamma-1.d0))
+      dsink_dT = dsink_dT + 0.5d0*(1.d0 + xrad/qrad)/(self%rad_tau*(gamma-1.d0))
     END IF
     !---Temperature floor, matching nlfun_apply: coefficients use max(T,T_floor); the per-cell
     !   source is explicit (constant within a step), so it adds nothing to the Jacobian
