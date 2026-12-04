@@ -1684,6 +1684,7 @@ CALL prof_toc(9)
 CALL prof_tic(10)
 CALL add_f_terms(self, a, b, self%dt)
 CALL add_t_sheath_terms(self, a, b, self%dt)
+CALL add_v_slip_wall_terms(self, a, b, self%dt)
 CALL prof_toc(10)
 NULLIFY(tmp_arr1)
 CALL b%get_local(tmp_arr1, 6)
@@ -1997,6 +1998,91 @@ gpsi = MATMUL(grads(1:2,:), psi_loc)
 by = DOT_PRODUCT(by_loc, vals)
 bn = ABS(DOT_PRODUCT(gpsi, tvec))/MAX(SQRT(SUM(gpsi**2) + by**2), 1.d-30)
 end function sheath_bn
+
+!------------------------------------------------------------------------------
+!> Free-slip wall (slip_wall): the wall term of the Maxwell-stress momentum force. xmhd_2d writes J x B in the
+!! integrated-by-parts form +dt int[(B.grad phi) B - |B|^2/2 grad phi]/(mu0 m_i n) R dA, which drops the boundary
+!! term -dt oint phi [(B.n_out) B - |B|^2/2 n_out]/(mu0 m_i n) R dl. With no-slip that row is overwritten by the
+!! Dirichlet condition; at a free-slip wall the tangential part (the magnetic tension B_n B_t/mu0 of field lines
+!! crossing the wall) must be kept. Added on the plasma-side cell of every limiter-contour edge (as the sheath term),
+!! projected onto the wall tangent at each slip DOF (the normal row stays the v.n = 0 constraint). LHS pass only.
+!------------------------------------------------------------------------------
+subroutine add_v_slip_wall_terms(self, a, b, dt)
+class(oft_mugtok_td_mfop), intent(inout) :: self
+class(oft_vector), target, intent(inout) :: a !< Source field
+class(oft_vector), intent(inout) :: b !< Result
+real(r8), intent(in) :: dt !< Timestep (0 for the RHS)
+real(r8), pointer, dimension(:) :: n_w, psi_w, pvac, by_w, rx, rz
+type(gs_factory), pointer :: dev
+type(oft_quad_type) :: quad_1d
+integer(i4), allocatable :: elist(:,:), cell_dofs(:)
+real(r8), allocatable :: basis_vals(:), basis_grads(:,:), n_loc(:), psi_loc(:), by_loc(:), ff(:), resR(:), resZ(:)
+integer(i4) :: i, k, jr, cell, ed, j
+real(r8) :: pts(2,2), dlen, tvec(2), nout(2), cen(2), coords(3), jac_mat(3,4), jac_det, nden, gpsi(2), by, Bv(3), Bn, B2, fR, fZ, w, rn, mi
+IF(.NOT.ASSOCIATED(self%parent_sim%mug%slip_bc)) RETURN
+IF(dt <= 0.d0) RETURN
+dev => self%parent_sim%tkmr%gs_device
+CALL sheath_edge_list(dev, elist)
+NULLIFY(n_w, psi_w, pvac, by_w, rx, rz)
+CALL a%get_local(n_w, 1)
+CALL a%get_local(psi_w, 6)
+CALL a%get_local(by_w, 7)
+CALL self%parent_sim%mug%psi_vac%get_local(pvac)
+psi_w = psi_w + pvac
+CALL b%get_local(rx, 2)
+CALL b%get_local(rz, 4)
+CALL set_quad_1d(quad_1d, lag_rep%order+2)
+ALLOCATE(cell_dofs(lag_rep%nce), n_loc(lag_rep%nce), psi_loc(lag_rep%nce), by_loc(lag_rep%nce), &
+         basis_vals(lag_rep%nce), basis_grads(3,lag_rep%nce), resR(lag_rep%nce), resZ(lag_rep%nce), ff(3))
+DO i=1,SIZE(elist,2)
+  cell = elist(2,i); ed = elist(1,i)
+  CALL lag_rep%ncdofs(cell, cell_dofs)
+  IF(.NOT.ANY(self%parent_sim%mug%slip_bc(cell_dofs)))CYCLE
+  n_loc = n_w(cell_dofs); psi_loc = psi_w(cell_dofs); by_loc = by_w(cell_dofs)
+  mi = self%parent_sim%mug%m_i(mesh%reg(cell))
+  pts(:,1) = mesh%r(1:2, mesh%lc(mesh%cell_ed(1,ed),cell))
+  pts(:,2) = mesh%r(1:2, mesh%lc(mesh%cell_ed(2,ed),cell))
+  dlen = SQRT(SUM((pts(:,1) - pts(:,2))**2)); tvec = (pts(:,1) - pts(:,2))/dlen
+  nout = [tvec(2), -tvec(1)]
+  cen = 0.d0
+  DO k=1,3
+    cen = cen + mesh%r(1:2, mesh%lc(k,cell))/3.d0
+  END DO
+  IF(DOT_PRODUCT(nout, 0.5d0*(pts(:,1)+pts(:,2)) - cen) < 0.d0) nout = -nout   ! outward from the plasma cell
+  resR = 0.d0; resZ = 0.d0
+  DO k=1,quad_1d%np
+    ff = 0.d0
+    ff(mesh%cell_ed(1,ed)) = quad_1d%pts(1,k)
+    ff(mesh%cell_ed(2,ed)) = 1.d0 - quad_1d%pts(1,k)
+    coords = mesh%log2phys(cell, ff)
+    CALL mesh%jacobian(cell, ff, jac_mat, jac_det)
+    DO jr=1,lag_rep%nce
+      CALL oft_blag_eval(lag_rep, cell, jr, ff, basis_vals(jr))
+      CALL oft_blag_geval(lag_rep, cell, jr, ff, basis_grads(:,jr), jac_mat)
+    END DO
+    nden = DOT_PRODUCT(n_loc, basis_vals)*self%parent_sim%mug%den_scale
+    IF(nden <= 0.d0) CYCLE
+    gpsi = MATMUL(basis_grads(1:2,:), psi_loc); by = DOT_PRODUCT(by_loc, basis_vals)
+    Bv = [-gpsi(2), by, gpsi(1)]/(coords(1)+gs_epsilon) + self%parent_sim%mug%B_0     ! (R, phi, Z), as xmhd_2d (cyl)
+    Bn = Bv(1)*nout(1) + Bv(3)*nout(2); B2 = SUM(Bv**2)
+    fR = Bn*Bv(1) - 0.5d0*B2*nout(1); fZ = Bn*Bv(3) - 0.5d0*B2*nout(2)               ! (T . n_out)*mu0, poloidal part
+    w = -dt*(coords(1)+gs_epsilon)*dlen*quad_1d%wts(k)/(mu0*mi*nden)
+    resR = resR + w*fR*basis_vals; resZ = resZ + w*fZ*basis_vals
+  END DO
+  DO jr=1,lag_rep%nce
+    j = cell_dofs(jr)
+    IF(.NOT.self%parent_sim%mug%slip_bc(j))CYCLE
+    rn = self%parent_sim%mug%slip_n(1,j)*resR(jr) + self%parent_sim%mug%slip_n(2,j)*resZ(jr)   ! keep only the tangential part
+    rx(j) = rx(j) + resR(jr) - self%parent_sim%mug%slip_n(1,j)*rn
+    rz(j) = rz(j) + resZ(jr) - self%parent_sim%mug%slip_n(2,j)*rn
+  END DO
+END DO
+CALL b%restore_local(rx, 2, wait=.TRUE.)
+CALL b%restore_local(rz, 4)
+DEALLOCATE(cell_dofs, n_loc, psi_loc, by_loc, basis_vals, basis_grads, resR, resZ, ff, elist)
+DEALLOCATE(n_w, psi_w, pvac, by_w, rx, rz)
+CALL quad_1d%delete()
+end subroutine add_v_slip_wall_terms
 
 !------------------------------------------------------------------------------
 !> Sheath heat-flux boundary condition for T (sheath_bc): the boundary term of
