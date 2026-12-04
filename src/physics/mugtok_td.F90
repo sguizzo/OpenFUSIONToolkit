@@ -67,6 +67,7 @@ REAL(r8) :: f_scale_prev = 1.d0 !< FF' scale (tkmr%f_scale) from previous timest
 CLASS(flux_func), POINTER :: I_prev => NULL() !< FF' profile (gs_equil%I) from previous timestep
 LOGICAL :: mhd_plasma = .FALSE. !< True when the plasma (region 1) is evolved with MHD (set by setup_mhd)
 LOGICAL :: fix_F_boundary = .TRUE. !< If true (default; set before setup_mhd), hold F = R B_phi at its initial value on the outer boundary of the mesh (Dirichlet; fixed TF current, as M3D-C1's iconst_bz=1) instead of the natural no-current condition, which conserves the total toroidal flux of the domain
+REAL(r8) :: slip_corner_deg = 30.d0 !< With slip_wall: wall vertices where the two adjacent wall edges turn by more than this angle [deg] are corners and stay no-slip (v = 0), as xmhd.F90 pins vertices; elsewhere the consistent-normal free slip applies
 LOGICAL :: slip_wall = .FALSE. !< Free-slip wall for the plasma flow (set before setup_mhd): at the plasma-wall interface only the normal (R,Z) velocity is held at zero (v.n = 0) and the tangential velocity is free (no viscous wall drag), as xmhd.F90 vbc='norm'; DOFs touched only by non-MHD cells stay pinned. Not with hyper_visc. .FALSE.: no-slip (v = 0)
 LOGICAL :: sheath_bc = .FALSE. !< Sheath heat-flux boundary condition for T at the plasma-wall interface (set before setup_mhd): the interface T DOFs are freed (no longer pinned) and the conducted heat flux out of the plasma is set to the sheath flux, -n chi grad(T).n_out = (sheath_gamma/2) n T c_s(T) |b.n|, c_s = sqrt(2 e T/sheath_mi) (sheath flow along B) (add_t_sheath_terms / add_t_sheath_jac). .FALSE.: fixed T (Dirichlet) on the interface
 REAL(r8) :: sheath_gamma = 7.d0 !< Sheath heat transmission factor (electrons + ions); enters as sheath_gamma/2 because the T equation is per particle of one species (p = 2 n T)
@@ -938,6 +939,47 @@ IF(self%slip_wall)THEN
     mhd_sim%velx_bc(j) = .FALSE.; mhd_sim%velz_bc(j) = .FALSE.
     nslip = nslip + 1
   END DO
+  !---Corners: a wall vertex whose two wall edges turn by more than slip_corner_deg stays no-slip (its normal is ill defined and a
+  !   free flow around a sharp convex corner runs away; ran to 7 km/s at the dome-tile corner at nu 4.6)
+  BLOCK
+  INTEGER(i4), ALLOCATABLE :: el(:,:), nvc(:)
+  REAL(r8), ALLOCATABLE :: vn(:,:,:)
+  REAL(r8) :: p1(2), p2(2), tv(2), no(2), cc(2), ln
+  INTEGER(i4) :: ie, kk, v1, v2, vv(2), ncorn
+  TYPE(gs_factory), POINTER :: devc
+  devc => self%tkmr%gs_device
+  CALL sheath_edge_list(devc, el)
+  ALLOCATE(nvc(mesh%np), vn(2,2,mesh%np)); nvc = 0; vn = 0.d0
+  DO ie=1,SIZE(el,2)
+    v1 = mesh%lc(mesh%cell_ed(1,el(1,ie)),el(2,ie)); v2 = mesh%lc(mesh%cell_ed(2,el(1,ie)),el(2,ie))
+    p1 = mesh%r(1:2,v1); p2 = mesh%r(1:2,v2); ln = SQRT(SUM((p1-p2)**2)); tv = (p1-p2)/ln; no = [tv(2), -tv(1)]
+    cc = 0.d0
+    DO kk=1,3
+      cc = cc + mesh%r(1:2,mesh%lc(kk,el(2,ie)))/3.d0
+    END DO
+    IF(DOT_PRODUCT(no, 0.5d0*(p1+p2) - cc) < 0.d0) no = -no
+    vv = [v1, v2]
+    DO kk=1,2
+      IF(nvc(vv(kk)) < 2)THEN
+        nvc(vv(kk)) = nvc(vv(kk)) + 1; vn(:,nvc(vv(kk)),vv(kk)) = no
+      ELSE
+        nvc(vv(kk)) = 3                     ! more than two wall edges meet (e.g. a gap mouth): treat as a corner
+      END IF
+    END DO
+  END DO
+  ncorn = 0
+  DO kk=1,mesh%np                           ! P2 vertex DOF index = mesh vertex index
+    IF(nvc(kk) < 2) CYCLE
+    IF(kk > lag_rep%ne) CYCLE
+    IF(.NOT.mhd_sim%slip_bc(kk)) CYCLE
+    IF(nvc(kk) == 3 .OR. DOT_PRODUCT(vn(:,1,kk), vn(:,2,kk)) < COS(self%slip_corner_deg*pi/180.d0))THEN
+      mhd_sim%slip_bc(kk) = .FALSE.; mhd_sim%velx_bc(kk) = .TRUE.; mhd_sim%velz_bc(kk) = .TRUE.
+      ncorn = ncorn + 1; nslip = nslip - 1
+    END IF
+  END DO
+  WRITE(*,'(A,I6,A,F6.1,A)')' Free-slip wall: ',ncorn,' corner vertices (wall turns by >',self%slip_corner_deg,' deg) kept no-slip'
+  DEALLOCATE(el, nvc, vn)
+  END BLOCK
   WRITE(*,'(A,I8,A,I8,A)')' Free-slip wall (slip_wall): ',nslip,' interface velocity DOFs with v.n = 0 (of ',COUNT(cand),' candidates)'
   DEALLOCATE(cand, bn)
   END BLOCK
