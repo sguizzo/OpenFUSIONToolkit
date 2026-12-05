@@ -128,7 +128,7 @@ REAL(r8) :: dt_rst = -1.d0 !< Timestep read from the restart file when resuming
 REAL(r8) :: dt_min_frac = 0.125d0 !< Stop the run (then plot) once step() retries have cut dt below dt_min_frac times the current phase's starting dt; <=0 disables (set in oft.in group sparc_vde_options)
 REAL(r8) :: dt_phase = 0.d0 !< Starting (nominal) dt of the current kick phase, the reference for dt_min_frac
 REAL(r8) :: kappa_tq2 = 3.084d25 !< kappa_perp [1/(m s)] from the second thermal quench on (M3D-C1: 0.2 normalized)
-REAL(r8) :: kappa_sol = -1.d0 !< kappa_perp [1/(m s)] on open field lines (psiN > kappa_sol_psiN0) wherever kappa_perp is larger, e.g. the pre-TQ value 1.542e20 so that kappa_tq2 acts only inside the LCFS; kappa_par is kept (xmhd_2d kappa_sol). <= 0: off (uniform kappa_perp)
+REAL(r8) :: kappa_sol = -1.d0 !< kappa_perp [1/(m s)] on open field lines (psiN > kappa_sol_psiN0), lower or higher than kappa_perp inside: e.g. the pre-TQ value 1.542e20 so that kappa_tq2 acts only inside the LCFS, or above kappa_tq2 for a wider warm SOL layer; kappa_par is kept (xmhd_2d kappa_sol). <= 0: off (uniform kappa_perp)
 LOGICAL :: evolve_pressure_cq = .TRUE. !< Pressure-conserving density diffusion (xmhd_2d evolve_pressure) in the current-quench phase (phase 4); .FALSE. removes its T source (D*T*lap(n)/n) there. The other phases always use .TRUE.
 REAL(r8) :: kappa_sol_psiN0 = 1.d0 !< Middle of the kappa_sol transition (normalized flux)
 REAL(r8) :: kappa_sol_dpsiN = 0.01d0 !< Width of the kappa_sol transition (normalized flux)

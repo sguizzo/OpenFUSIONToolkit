@@ -142,7 +142,7 @@ TYPE, public :: oft_xmhd_2d_sim
   REAL(r8) :: visc_sol_psiN0 = 1.d0 !< Normalized flux at the middle of the psi-keyed visc_sol_mult transition
   REAL(r8) :: visc_sol_dpsiN = 0.002d0 !< Width in normalized flux of the psi-keyed visc_sol_mult transition
   REAL(r8) :: drag_rate = 0.d0 !< Linear drag rate kappa [1/s] on the poloidal velocity (R and Z): adds +kappa*v to dv/dt, i.e. a force -m_i*n*kappa*v_pol in the MHD region (a TSC-style 'drag term'). Not gradient based, so it damps flow at all scales equally and adds no wall-layer dissipation; 0 = off
-  REAL(r8) :: kappa_sol = -1.d0 !< Cross-field conductivity kappa=chi*n [1/(m s)] on open field lines: where kappa(reg) exceeds it, kappa_perp -> kappa(reg) + (kappa_sol - kappa(reg))*f with f = (1+tanh((psiN-kappa_sol_psiN0)/kappa_sol_dpsiN))/2 (psiN from psi_norm_bounds, current iterate's psi, no Jacobian term for the psi dependence); the field-aligned conductivity chi_par_mult*kappa(reg) is kept. For a TQ kappa_perp raised only inside the LCFS. <= 0 or kappa not allocated: off
+  REAL(r8) :: kappa_sol = -1.d0 !< Cross-field conductivity kappa=chi*n [1/(m s)] on open field lines (lower or higher than kappa(reg)): kappa_perp -> kappa(reg) + (kappa_sol - kappa(reg))*f with f = (1+tanh((psiN-kappa_sol_psiN0)/kappa_sol_dpsiN))/2 (psiN from psi_norm_bounds, current iterate's psi, no Jacobian term for the psi dependence); the field-aligned conductivity chi_par_mult*kappa(reg) is kept. For a TQ kappa_perp raised only inside the LCFS. <= 0 or kappa not allocated: off
   REAL(r8) :: kappa_sol_psiN0 = 1.d0 !< Normalized flux at the middle of the kappa_sol transition
   REAL(r8) :: kappa_sol_dpsiN = 0.01d0 !< Width in normalized flux of the kappa_sol transition
   REAL(r8) :: psi_norm_bounds(2) = [0.d0,1.d0] !< [LCFS, axis] poloidal flux for psiN (set by the caller each step, e.g. from gs_equil%plasma_bounds)
@@ -1823,16 +1823,17 @@ IF(PRESENT(deta_dT))THEN
 END IF
 end subroutine spitzer_eta
 !---------------------------------------------------------------------------
-!> Open-field-line cross-field conductivity (kappa_sol): lowers kappa_perp outside the LCFS to kappa_sol where the
-!! region value kappa_reg is larger, keeping the field-aligned conductivity chi_par_mult*kappa_reg. Returns the
-!! local chi = kappa_perp/n and the local parallel/perpendicular ratio. No-op when kappa_sol <= 0 or psiN is undefined.
+!> Open-field-line cross-field conductivity (kappa_sol): sets kappa_perp outside the LCFS to kappa_sol (lower or
+!! higher than the region value kappa_reg), keeping the field-aligned conductivity chi_par_mult*kappa_reg. Returns the
+!! local chi = kappa_perp/n and the local parallel/perpendicular ratio. No-op when kappa_sol <= 0, kappa_sol = kappa_reg
+!! or psiN is undefined.
 !---------------------------------------------------------------------------
 PURE SUBROUTINE kappa_sol_adjust(sim, psi, kappa_reg, n, chi, par_mult)
 CLASS(oft_xmhd_2d_sim), INTENT(in) :: sim
 REAL(r8), INTENT(in) :: psi, kappa_reg, n
 REAL(r8), INTENT(inout) :: chi, par_mult
 REAL(r8) :: dpb, psiN, f, kap
-IF (sim%kappa_sol <= 0.d0 .OR. kappa_reg <= sim%kappa_sol) RETURN
+IF (sim%kappa_sol <= 0.d0 .OR. kappa_reg == sim%kappa_sol) RETURN
 dpb = sim%psi_norm_bounds(2) - sim%psi_norm_bounds(1)
 IF (ABS(dpb) <= 1.d-12*MAX(ABS(sim%psi_norm_bounds(2)), 1.d-30)) RETURN
 psiN = (sim%psi_norm_bounds(2) - psi)/dpb
