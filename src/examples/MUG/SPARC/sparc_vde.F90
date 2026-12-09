@@ -7,7 +7,7 @@
 !   phase 4  CQ         afterwards
 ! Per-phase options are named <quantity>_kick, _vde, _tq, _cq; a _tq or _cq value < 0 (the default)
 ! means "same as the previous phase" (tq -> vde, cq -> tq), so a run that does not set them keeps the VDE
-! values through the quench. Coils are fixed at the equilibrium values; v_phi is pinned to 0.
+! values through the quench. Within the VDE the hyperviscosity can be raised at given times (t_hyper_switch). Coils are fixed at the equilibrium values; v_phi is pinned to 0.
 ! Options: group &sparc_vde_options in oft.in (an unknown entry aborts).
 #include "local.h"
 PROGRAM sparc_vde
@@ -58,6 +58,7 @@ LOGICAL :: dt_clipped = .FALSE. !< This step's dt was shortened to end on the ki
 LOGICAL :: dt_adapt_on = .FALSE. !< Adaptive dt active in the current phase
 LOGICAL :: dyn_visc = .FALSE. !< Dynamic viscosity (mu_vde > 0)
 INTEGER(i4) :: n_clean = 0, n_grow
+INTEGER(i4) :: nsw = 0, nsw_prev = -1 !< Number of hyperviscosity switches in effect (now / at the last coefficient update)
 !------------------------------------------------------------------------------
 ! Options (&sparc_vde_options)
 !------------------------------------------------------------------------------
@@ -87,6 +88,10 @@ REAL(r8) :: visc_bulk_kick = 0.d0 !< Bulk (compressional) kinematic viscosity [m
 REAL(r8) :: visc_bulk_vde = 0.d0, visc_bulk_tq = -1.d0, visc_bulk_cq = -1.d0
 REAL(r8) :: visc_hyper_kick = 0.d0 !< Hyperviscosity nu4 [m^4/s] (xmhd_2d nu4); > 0 in any phase creates the W fields
 REAL(r8) :: visc_hyper_vde = 0.d0, visc_hyper_tq = -1.d0, visc_hyper_cq = -1.d0
+REAL(r8) :: t_hyper_switch(4) = 0.d0 !< VDE hyperviscosity switches: from t >= t_hyper_switch(k) [s] the VDE value is visc_hyper_switch(k)
+  !! (mu_hyper_switch(k) with dynamic viscosity); 0 = unused, used entries ascending. core02p2 chain: 64 ms (2e-2), 81.8 ms (2.0)
+REAL(r8) :: visc_hyper_switch(4) = 0.d0 !< Kinematic nu4 [m^4/s] from t_hyper_switch(k)
+REAL(r8) :: mu_hyper_switch(4) = 0.d0 !< Dynamic hyperviscosity [kg m/s] from t_hyper_switch(k) (with mu_vde > 0)
 REAL(r8) :: mu_vde = -1.d0 !< If > 0: dynamic viscosities are used instead of visc_* (xmhd_2d mu, mu_bulk, mu4; nu = mu/(m_i n), as M3D-C1 amu): dynamic shear viscosity [kg/(m s)] in the VDE
 REAL(r8) :: mu_kick = -1.d0 !< ... in the settle and kick phases (< 0: mu_vde)
 REAL(r8) :: mu_tq = -1.d0, mu_cq = -1.d0
@@ -122,6 +127,7 @@ INTEGER(i4) :: gap_regs(32) = 0 !< Non-conductor regions that get the poloidal r
 REAL(r8) :: eta_gap_pol = -1.d0 !< Poloidal resistivity [Ohm*m] of gap_regs (<= 0: mugtok_td's vacuum fallback); M3D-C1: 1.94e-3
 REAL(r8) :: eta_vac_pol = -1.d0 !< Poloidal resistivity [Ohm*m] of the other non-plasma, non-conductor regions (<= 0: fallback)
 LOGICAL :: ohmic_heating = .FALSE. !< Ohmic heating eta*J^2 in the temperature equation (creates the J_phi field)
+INTEGER(i4) :: ohmic_start_phase = 0 !< With ohmic_heating: heating from this phase on (0 = whole run, 3 = from the thermal quench, as the core02p2 chain)
 LOGICAL :: ohmic_eta_implicit = .FALSE. !< eta in the Ohmic heating from the iterate's T (psi and F keep the lagged eta)
 REAL(r8) :: T_floor = -1.d0 !< Temperature floor [eV] (xmhd.F90 scheme; <= 0: off)
 !---Solver
@@ -136,7 +142,7 @@ NAMELIST/sparc_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   F0_vac,m_i_plasma,n_offset,T_scale,T_offset, &
   t_kick_start,t_kick_dur,t_tq_start,t_tq_dur, &
   visc_kick,visc_vde,visc_tq,visc_cq,visc_bulk_kick,visc_bulk_vde,visc_bulk_tq,visc_bulk_cq, &
-  visc_hyper_kick,visc_hyper_vde,visc_hyper_tq,visc_hyper_cq, &
+  visc_hyper_kick,visc_hyper_vde,visc_hyper_tq,visc_hyper_cq,t_hyper_switch,visc_hyper_switch,mu_hyper_switch, &
   mu_kick,mu_vde,mu_tq,mu_cq,mu_bulk_kick,mu_bulk_vde,mu_bulk_tq,mu_bulk_cq, &
   mu_hyper_kick,mu_hyper_vde,mu_hyper_tq,mu_hyper_cq, &
   mass_scale_kick,mass_scale_vde,mass_scale_tq,mass_scale_cq, &
@@ -144,7 +150,7 @@ NAMELIST/sparc_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   dt_kick,dt_max_kick,dt_vde,dt_tq,dt_max_tq,dt_cq, &
   dt_adapt_kick,dt_adapt_vde,dt_adapt_tq,dt_adapt_cq,lin_its_target,dt_hist,dt_grow_steps, &
   spitzer_T_off,spitzer_fac,eta_plate_pol,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol, &
-  ohmic_heating,ohmic_eta_implicit,T_floor, &
+  ohmic_heating,ohmic_start_phase,ohmic_eta_implicit,T_floor, &
   lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,newton_backtrack
 !------------------------------------------------------------------------------
 ! Initialize environment and read options
@@ -155,6 +161,10 @@ READ(io_unit,sparc_vde_options,IOSTAT=ierr)
 CLOSE(io_unit)
 IF(ierr>0)CALL oft_abort('Error reading sparc_vde_options (unknown or malformed entry)','sparc_vde',__FILE__)
 dyn_visc = (mu_vde > 0.d0)
+DO i=2,SIZE(t_hyper_switch)
+  IF(t_hyper_switch(i) > 0.d0 .AND. t_hyper_switch(i) <= t_hyper_switch(i-1)) &
+    CALL oft_abort('t_hyper_switch: used entries must be > 0, ascending and first','sparc_vde',__FILE__)
+END DO
 IF(dyn_visc .AND. (mu_kick < 0.d0)) mu_kick = mu_vde
 !------------------------------------------------------------------------------
 ! Mesh and Lagrange space at the equilibrium's element order
@@ -272,7 +282,8 @@ mhd_flag(1) = .TRUE.
 spitzer_fac_2d = spitzer_fac
 spitzer_T_off_2d = spitzer_T_off
 b_sim%hyper_visc = ANY([visc_hyper_kick, visc_hyper_vde, visc_hyper_tq, visc_hyper_cq] > 0.d0) .OR. &
-  (dyn_visc .AND. ANY([mu_hyper_kick, mu_hyper_vde, mu_hyper_tq, mu_hyper_cq] > 0.d0))
+  ANY(visc_hyper_switch > 0.d0 .AND. t_hyper_switch > 0.d0) .OR. (dyn_visc .AND. &
+  (ANY([mu_hyper_kick, mu_hyper_vde, mu_hyper_tq, mu_hyper_cq] > 0.d0) .OR. ANY(mu_hyper_switch > 0.d0 .AND. t_hyper_switch > 0.d0)))
 b_sim%ohmic = ohmic_heating
 b_sim%save_rst = .NOT.plot_only ! plot-only: do not overwrite mugtok_00000.rst
 b_sim%rst_freq = 1
@@ -321,8 +332,13 @@ dtc%nhist_max = dt_hist
 WRITE(*,'(A,4ES11.3)')' Shear viscosity kick/vde/tq/cq: ',(pval(visc_kick,visc_vde,visc_tq,visc_cq,i),i=1,4)
 WRITE(*,'(A,4ES11.3)')' Mass scale       kick/vde/tq/cq: ',(pval(mass_scale_kick,mass_scale_vde,mass_scale_tq,mass_scale_cq,i),i=1,4)
 WRITE(*,'(A,4ES11.3)')' kappa_perp       kick/vde/tq/cq: ',(pval(kappa_perp_kick,kappa_perp_vde,kappa_perp_tq,kappa_perp_cq,i),i=1,4)
-WRITE(*,'(A,L2,A,L2,A,L2,A,ES11.3)')' Dynamic viscosity:',dyn_visc,'  hyperviscosity:',b_sim%hyper_visc, &
-  '  Ohmic heating:',ohmic_heating,'  kappa_par:',kappa_par
+WRITE(*,'(A,L2,A,L2,A,L2,A,I2,A,ES11.3)')' Dynamic viscosity:',dyn_visc,'  hyperviscosity:',b_sim%hyper_visc, &
+  '  Ohmic heating:',ohmic_heating,' from phase',ohmic_start_phase,'  kappa_par:',kappa_par
+DO i=1,SIZE(t_hyper_switch)
+  IF(t_hyper_switch(i) <= 0.d0)EXIT
+  WRITE(*,'(A,ES12.4,A,ES12.4,A,ES12.4)')' VDE hyperviscosity switch at t =',t_hyper_switch(i),' s: nu4 =', &
+    visc_hyper_switch(i),'  mu4 =',mu_hyper_switch(i)
+END DO
 IF(t_tq_start > 0.d0)THEN
   WRITE(*,'(A,ES12.4,A,ES12.4,A)')' Thermal quench from t =',t_tq_start,' s for',t_tq_dur,' s, then the current quench'
 ELSE
@@ -356,6 +372,15 @@ DO i=rst_start+1,nstep_total
   ELSE
     phase = 4
   END IF
+  nsw = 0
+  IF(phase >= 2) nsw = COUNT(t_hyper_switch > 0.d0 .AND. t >= t_hyper_switch*(1.d0-1.d-12))
+  !---Hyperviscosity switch within a phase: new coefficients and preconditioner, dt and controller kept
+  IF(phase == phase_prev .AND. nsw /= nsw_prev)THEN
+    CALL set_phase_coefs(phase)
+    nsw_prev = nsw
+    b_sim%pre_force_update = .TRUE.
+    WRITE(*,'(A,ES12.4,A,ES12.4)')' Hyperviscosity switch at t =',t,': nu4(1) =',b_sim%mug%nu4(1)
+  END IF
   !---Phase entry: coefficients, dt, controller. Within a phase dt is left as step() returns it (retries)
   IF(phase /= phase_prev)THEN
     CALL set_phase_coefs(phase)
@@ -375,7 +400,7 @@ DO i=rst_start+1,nstep_total
       dt_adapt_on = dt_adapt_kick
     CASE(2) ! VDE
       dt = dt_vde
-      IF(dt_adapt_kick .AND. phase_prev == 1) dt = dt_kick_last ! adaptive kick: ramp on from its last dt
+      IF((dt_adapt_kick .OR. dt_adapt_vde) .AND. phase_prev == 1) dt = dt_kick_last ! adaptive: ramp on from the kick's last dt
       dt_grow_cap = dt_vde
       dtc%dt_max = dt_vde
       b_sim%pre_freq = pre_freq
@@ -396,6 +421,7 @@ DO i=rst_start+1,nstep_total
     IF(phase_prev < 0 .AND. rst_start > 0) dt = dt_rst ! resuming: keep the restart file's dt
     dt_stop_ref = dt
     phase_prev = phase
+    nsw_prev = nsw
     n_clean = 0
     CALL dtc%reset()
     b_sim%pre_force_update = .TRUE. ! coefficients changed: rebuild the preconditioner
@@ -412,7 +438,7 @@ DO i=rst_start+1,nstep_total
       dt = 0.5d0*(t_kick_start+t_kick_dur-t)
     END IF
   END IF
-  WRITE(*,*)"Step: ",i,"  t = ",t,"  phase = ",phase,"  kappa(1) = ",b_sim%mug%kappa(1), &
+  WRITE(*,*)"Step: ",i,"  t = ",t,"  kick_phase = ",phase,"  kappa(1) = ",b_sim%mug%kappa(1), &
     "  kappa_par = ",b_sim%mug%kappa(1)*b_sim%mug%cond_par_ratio,"  nu(1) = ",b_sim%mug%nu(1), &
     "  nu_bulk(1) = ",b_sim%mug%nu_bulk(1),"  mass_scale = ",b_sim%mug%m_i(1)/m_i_plasma, &
     "  evolve_pressure = ",b_sim%mug%evolve_pressure
@@ -473,17 +499,18 @@ END FUNCTION pval
 !---------------------------------------------------------------------------
 !> Set the plasma (region 1) coefficients of phase ph: viscosities (kinematic, or dynamic with mu_vde > 0),
 !! ion mass, kappa_perp (the settle phase uses the VDE value), kappa_par fixed, pressure-conserving density
-!! diffusion after the kick
+!! diffusion after the kick, Ohmic heating from ohmic_start_phase
 !---------------------------------------------------------------------------
 SUBROUTINE set_phase_coefs(ph)
 INTEGER(i4), INTENT(in) :: ph
 b_sim%mug%nu(1) = pval(visc_kick, visc_vde, visc_tq, visc_cq, ph)
 b_sim%mug%nu_bulk(1) = pval(visc_bulk_kick, visc_bulk_vde, visc_bulk_tq, visc_bulk_cq, ph)
-b_sim%mug%nu4(1) = pval(visc_hyper_kick, visc_hyper_vde, visc_hyper_tq, visc_hyper_cq, ph)
+b_sim%mug%nu4(1) = pval(visc_hyper_kick, hyp_vde(visc_hyper_vde, visc_hyper_switch), visc_hyper_tq, visc_hyper_cq, ph)
 IF(dyn_visc)THEN
   b_sim%mug%mu(1) = pval(mu_kick, mu_vde, mu_tq, mu_cq, ph)
   b_sim%mug%mu_bulk(1) = pval(mu_bulk_kick, mu_bulk_vde, mu_bulk_tq, mu_bulk_cq, ph)
-  IF(ALLOCATED(b_sim%mug%mu4)) b_sim%mug%mu4(1) = pval(mu_hyper_kick, mu_hyper_vde, mu_hyper_tq, mu_hyper_cq, ph)
+  IF(ALLOCATED(b_sim%mug%mu4)) b_sim%mug%mu4(1) = pval(mu_hyper_kick, hyp_vde(mu_hyper_vde, mu_hyper_switch), &
+    mu_hyper_tq, mu_hyper_cq, ph)
 END IF
 b_sim%mug%m_i(1) = m_i_plasma*pval(mass_scale_kick, mass_scale_vde, mass_scale_tq, mass_scale_cq, ph)
 IF(ph == 0)THEN
@@ -493,5 +520,14 @@ ELSE
 END IF
 b_sim%mug%cond_par_ratio = kappa_par/b_sim%mug%kappa(1)
 b_sim%mug%evolve_pressure = (ph >= 2)
+b_sim%mug%ohmic = ohmic_heating .AND. (ph >= ohmic_start_phase)
 END SUBROUTINE set_phase_coefs
+!---------------------------------------------------------------------------
+!> VDE hyperviscosity with the nsw switches in effect (the TQ/CQ fall back to it)
+!---------------------------------------------------------------------------
+REAL(r8) FUNCTION hyp_vde(v_vde, v_switch)
+REAL(r8), INTENT(in) :: v_vde, v_switch(:)
+hyp_vde = v_vde
+IF(nsw > 0) hyp_vde = v_switch(nsw)
+END FUNCTION hyp_vde
 END PROGRAM sparc_vde
