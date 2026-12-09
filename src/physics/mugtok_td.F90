@@ -12,8 +12,9 @@ USE oft_solver_base, ONLY: oft_solver
 USE oft_native_solvers, ONLY: oft_nksolver, oft_native_gmres_solver
 USE oft_solver_utils, ONLY: create_cg_solver, create_diag_pre, create_bjacobi_pre, create_native_pre
 USE oft_lu, ONLY: oft_lusolver
-USE oft_la_utils, ONLY: create_matrix, graph_add_dense_blocks, create_vector, create_dense_graph
-USE oft_native_la, ONLY: oft_native_matrix
+USE oft_la_utils, ONLY: create_matrix, graph_add_dense_blocks, create_vector, create_dense_graph, create_local_stitch
+USE oft_native_la, ONLY: oft_native_matrix, native_matrix_cast
+USE oft_la_base, ONLY: oft_map
 !
 USE fem_composite, ONLY: oft_fem_comp_type, fem_graph_create
 USE fem_utils, ONLY: fem_dirichlet_diag, fem_dirichlet_vec
@@ -24,7 +25,7 @@ USE oft_gs, ONLY: gs_epsilon, gs_equil, gs_factory, gs_update_bounds, gs_test_bo
 USE oft_gs_td, ONLY: oft_tmaker_td_mfop, build_vac_op, apply_rhs
 USE oft_mesh_local_util, ONLY: mesh_local_findedge
 USE xmhd_2d, ONLY: oft_xmhd_2d_sim, build_approx_jacobian, xmhd_2d_freeze_eta_temp, xmhd_2d_floor_update
-USE oft_stitching, ONLY: seam_list
+USE oft_stitching, ONLY: seam_list, oft_seam
 IMPLICIT NONE
 #include "local.h"
 #if !defined(TDIFF_RST_LEN)
@@ -69,6 +70,8 @@ LOGICAL :: pre_built = .FALSE. !< The preconditioner has been built at least onc
 LOGICAL :: pre_force_update = .FALSE. !< Force a Jacobian/preconditioner rebuild on the next step (set by the caller after changing physics coefficients, e.g. nu, m_i, kappa); cleared by the rebuild. Only matters with pre_freq > 1
 INTEGER(i4) :: pre_age = 0 !< Number of steps since the approximate Jacobian/preconditioner was last rebuilt
 LOGICAL :: pre_rebuilt = .FALSE. !< Output of step: the accepted step started with (or was retried with) a freshly rebuilt preconditioner; used by the drivers' adaptive dt controller (mug_dt_control) to keep steps with an aging LU out of its GMRES history
+LOGICAL :: lu_reduce_pinned = .FALSE. !< Full-LU preconditioner on the unpinned unknowns only (mugtok_pinned_lu): rows of the approximate Jacobian that hold only their diagonal (Dirichlet-pinned DOFs: velocities/n/T/W outside the MHD region, v_phi without toroidal flow, ...) are solved directly and left out of the factorization; exact, same preconditioner as the full LU. Set before setup_mhd
+CLASS(oft_solver), POINTER :: lu => NULL() !< The LU solver itself (self%pre, or the inner solver of the pinned-DOF reduction): set its package here
 LOGICAL :: use_full_lu = .TRUE. !< In MHD-plasma mode, use a complete LU of the coupled Jacobian (default) instead of per-field block-Jacobi (one LU per field block; less memory, poorer linear convergence in the stiff near-ideal regime). Set before setup_mhd
 REAL(r8) :: lin_rtol = 1.d-14 !< Relative tolerance of the linear (GMRES) solve inside Newton: it stops when |r| < lin_tol (absolute) or |r|/|r0| < lin_rtol, whichever comes first (inexact Newton). The default leaves only the absolute tolerance active; e.g. 1e-6 lets an inexact preconditioner (spatial block-Jacobi) stop once the linear residual is a small fraction of the current |F|. Set before calling setup_mhd
 
@@ -102,6 +105,33 @@ contains
     !> Delete time-advance operator
     procedure :: delete => delete_mfop
 end type oft_mugtok_td_mfop
+
+!---------------------------------------------------------------------------
+!> LU preconditioner on the unpinned unknowns only. Rows of the matrix A that hold only their diagonal d_p
+!! (pinned DOFs, found from the values at the first update) are solved as x_p = g_p/d_p; the rest is the
+!! reduced system A_ff x_f = g_f - A_fp x_p, factorized by an inner LU solver. Equivalent to the LU of A.
+!! Later updates check that those rows are still diagonal-only and redo the reduction otherwise.
+!---------------------------------------------------------------------------
+TYPE, EXTENDS(oft_solver) :: mugtok_pinned_lu
+  CLASS(oft_solver), POINTER :: inner => NULL() !< LU solver of the reduced system
+  CLASS(oft_matrix), POINTER :: rA => NULL() !< Reduced matrix (unpinned rows and columns)
+  CLASS(oft_vector), POINTER :: ru => NULL(), rg => NULL() !< Reduced solution / right-hand side
+  TYPE(oft_seam), POINTER :: rstitch => NULL() !< Local stitching of the reduced vectors
+  TYPE(oft_map), POINTER :: rmap => NULL() !< Map of the reduced vectors
+  INTEGER(i4) :: n = 0 !< Size of the full system
+  INTEGER(i4) :: nred = 0 !< Size of the reduced system
+  INTEGER(i4) :: npin_corr = 0 !< Applications with a nonzero pinned right-hand side (column correction done)
+  INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: rkr => NULL(), rlc => NULL() !< Reduced CSR structure (only while building)
+  INTEGER(i4), ALLOCATABLE :: ifree(:) !< Full index of each reduced unknown
+  INTEGER(i4), ALLOCATABLE :: fmap(:) !< Reduced index of each full unknown (0 = pinned)
+  INTEGER(i4), ALLOCATABLE :: ipin(:) !< Full indices of the pinned unknowns
+  INTEGER(i4), ALLOCATABLE :: kdiag(:) !< Position of each pinned unknown's diagonal in the full matrix values
+  INTEGER(i4), ALLOCATABLE :: gidx(:) !< Position in the full matrix values of each reduced matrix entry
+CONTAINS
+  PROCEDURE :: apply => pinned_lu_apply
+  PROCEDURE :: update => pinned_lu_update
+  PROCEDURE :: delete => pinned_lu_delete
+END TYPE mugtok_pinned_lu
 
 TYPE(oft_mugtok_td), POINTER :: current_sim => NULL() !<Current mug/tokamaker simulation object
 !---Per-step wall-clock timers [s] (reset at the start of each step, printed as the "Step timing" line)
@@ -487,8 +517,18 @@ DEALLOCATE(fe_graphs)
 !------------------------------------------------------------------------------
 IF(self%mhd_plasma .AND. .NOT.self%use_full_lu)THEN
     CALL create_bjacobi_pre(self%pre, -1) ! one LU block per field block
+    self%lu=>self%pre
+ELSE IF(self%lu_reduce_pinned)THEN
+    IF(oft_env%nprocs>1)CALL oft_abort('lu_reduce_pinned needs a single MPI process','setup_mugtok_td',__FILE__)
+    ALLOCATE(mugtok_pinned_lu::self%pre)
+    SELECT TYPE(this=>self%pre)
+      TYPE IS(mugtok_pinned_lu)
+        CALL create_native_pre(this%inner, "lu")
+        self%lu=>this%inner
+    END SELECT
 ELSE
     CALL create_native_pre(self%pre, "lu")
+    self%lu=>self%pre
 END IF
 self%pre%A=>self%nlfun%jac_op
 
@@ -1096,6 +1136,10 @@ WRITE(*,'(A,6(A,F7.2),A,I4,A,5(A,F7.2),A,2(A,F7.2))')' Step timing [s]:','  tk_u
     '  jac',tm(tm_jac),'  LU',tm(tm_lu),'  rhs',tm(tm_rhs),'  newton',tm(tm_newton), &
     '  = residual',tm(tm_res),' (',n_res,' calls:','  tk',tm(tm_res_tk),'  vac',tm(tm_res_vac),'  mug',tm(tm_res_mug), &
     '  F',tm(tm_res_f),')  + solve/gmres',tm(tm_newton)-tm(tm_res),'  |','  post',tm(tm_post),'  rst',tm(tm_rst)
+SELECT TYPE(this=>self%pre)
+  TYPE IS(mugtok_pinned_lu)
+    IF(this%npin_corr>0)WRITE(*,'(A,I6)')' Pinned-DOF LU: applications with nonzero pinned RHS (cumulative):',this%npin_corr
+END SELECT
 end subroutine step_mugtok_td
 
 !------------------------------------------------------
@@ -2239,6 +2283,221 @@ SUBROUTINE mugtok_mfnk_update(a)
 CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Current solution vector
 CALL current_sim%mfmat%update(a)
 END SUBROUTINE mugtok_mfnk_update
+!---------------------------------------------------------------------------
+!> Update the pinned-DOF LU: on the first call (or when a pinned row gained off-diagonal values) find the
+!! diagonal-only rows of A and build the reduced structure; then copy the values and update the inner LU
+!---------------------------------------------------------------------------
+SUBROUTINE pinned_lu_update(self, new_pattern)
+CLASS(mugtok_pinned_lu), INTENT(inout) :: self
+LOGICAL, OPTIONAL, INTENT(in) :: new_pattern
+CLASS(oft_native_matrix), POINTER :: Af, Ar
+REAL(r8), POINTER, CONTIGUOUS :: vals(:)
+LOGICAL :: rebuild, newpat
+INTEGER(i4) :: i, k, ip
+newpat = .FALSE.
+IF(PRESENT(new_pattern))newpat = new_pattern
+IF(.NOT.native_matrix_cast(Af,self%A))CALL oft_abort('Native matrix required','pinned_lu_update',__FILE__)
+IF(ASSOCIATED(Af%Mfull))THEN
+  vals=>Af%Mfull
+ELSE
+  vals=>Af%M
+END IF
+!---Check that the pinned rows are still diagonal-only
+rebuild = .NOT.ALLOCATED(self%ifree)
+IF(.NOT.rebuild)THEN
+  DO ip=1,SIZE(self%ipin)
+    i = self%ipin(ip)
+    DO k=Af%kr(i),Af%kr(i+1)-1
+      IF((k/=self%kdiag(ip)).AND.(vals(k)/=0.d0))THEN
+        rebuild = .TRUE.
+        EXIT
+      END IF
+    END DO
+    IF(rebuild)EXIT
+  END DO
+  IF(rebuild.AND.oft_env%head_proc)WRITE(*,'(A)')' Pinned-DOF LU: a pinned row gained off-diagonal entries; redoing the reduction'
+END IF
+IF(rebuild)THEN
+  CALL pinned_lu_build(self, Af, vals)
+  newpat = .TRUE.
+END IF
+!---Copy the reduced values
+IF(.NOT.native_matrix_cast(Ar,self%rA))CALL oft_abort('Native reduced matrix required','pinned_lu_update',__FILE__)
+DO k=1,SIZE(self%gidx)
+  Ar%M(k) = vals(self%gidx(k))
+END DO
+CALL self%inner%update(newpat)
+END SUBROUTINE pinned_lu_update
+!---------------------------------------------------------------------------
+!> Find the diagonal-only rows of the full matrix and build the reduced matrix, vectors and index maps
+!---------------------------------------------------------------------------
+SUBROUTINE pinned_lu_build(self, Af, vals)
+CLASS(mugtok_pinned_lu), INTENT(inout) :: self
+CLASS(oft_native_matrix), INTENT(in) :: Af
+REAL(r8), CONTIGUOUS, INTENT(in) :: vals(:)
+TYPE(oft_graph_ptr) :: graphs(1,1)
+TYPE(seam_list) :: stitch_tmp(1)
+TYPE(map_list) :: map_tmp(1)
+CLASS(oft_native_matrix), POINTER :: Ar
+LOGICAL, ALLOCATABLE :: pinned(:)
+INTEGER(i4) :: i, k, kd, nnzr, npin, ip
+LOGICAL :: offd
+!---Free previous reduction
+IF(ALLOCATED(self%ifree))THEN
+  CALL self%rA%delete(); DEALLOCATE(self%rA)
+  CALL self%ru%delete(); CALL self%rg%delete(); DEALLOCATE(self%ru, self%rg)
+  DEALLOCATE(self%ifree, self%fmap, self%ipin, self%kdiag, self%gidx)
+END IF
+self%n = Af%nr
+ALLOCATE(pinned(self%n))
+pinned = .FALSE.
+DO i=1,self%n
+  kd = 0
+  offd = .FALSE.
+  DO k=Af%kr(i),Af%kr(i+1)-1
+    IF(Af%lc(k)==i)THEN
+      kd = k
+    ELSE IF(vals(k)/=0.d0)THEN
+      offd = .TRUE.
+    END IF
+  END DO
+  IF(kd>0)pinned(i) = (.NOT.offd).AND.(vals(kd)/=0.d0)
+END DO
+npin = COUNT(pinned)
+self%nred = self%n - npin
+ALLOCATE(self%ifree(self%nred), self%fmap(self%n), self%ipin(npin), self%kdiag(npin))
+self%fmap = 0
+k = 0; ip = 0
+DO i=1,self%n
+  IF(pinned(i))THEN
+    ip = ip + 1
+    self%ipin(ip) = i
+    DO kd=Af%kr(i),Af%kr(i+1)-1
+      IF(Af%lc(kd)==i)self%kdiag(ip) = kd
+    END DO
+  ELSE
+    k = k + 1
+    self%ifree(k) = i
+    self%fmap(i) = k
+  END IF
+END DO
+!---Reduced CSR structure (column order kept: fmap is monotone)
+nnzr = 0
+DO i=1,self%n
+  IF(pinned(i))CYCLE
+  DO k=Af%kr(i),Af%kr(i+1)-1
+    IF(self%fmap(Af%lc(k))>0)nnzr = nnzr + 1
+  END DO
+END DO
+ALLOCATE(self%rkr(self%nred+1), self%rlc(nnzr), self%gidx(nnzr))
+nnzr = 0
+self%rkr(1) = 1
+DO i=1,self%n
+  IF(pinned(i))CYCLE
+  DO k=Af%kr(i),Af%kr(i+1)-1
+    IF(self%fmap(Af%lc(k))>0)THEN
+      nnzr = nnzr + 1
+      self%rlc(nnzr) = self%fmap(Af%lc(k))
+      self%gidx(nnzr) = k
+    END IF
+  END DO
+  self%rkr(self%fmap(i)+1) = nnzr + 1
+END DO
+DEALLOCATE(pinned)
+!---Reduced vectors and matrix
+IF(.NOT.ASSOCIATED(self%rstitch))THEN
+  ALLOCATE(self%rstitch, self%rmap)
+ELSE
+  DEALLOCATE(self%rstitch, self%rmap)
+  ALLOCATE(self%rstitch, self%rmap)
+END IF
+CALL create_local_stitch(self%rstitch, self%rmap, self%nred)
+stitch_tmp(1)%s=>self%rstitch
+map_tmp(1)%m=>self%rmap
+CALL create_vector(self%ru, stitch_tmp, map_tmp)
+CALL self%ru%new(self%rg)
+ALLOCATE(graphs(1,1)%g)
+graphs(1,1)%g%nr = self%nred; graphs(1,1)%g%nrg = self%nred
+graphs(1,1)%g%nc = self%nred; graphs(1,1)%g%ncg = self%nred
+graphs(1,1)%g%nnz = nnzr
+graphs(1,1)%g%kr=>self%rkr
+graphs(1,1)%g%lc=>self%rlc
+CALL create_matrix(self%rA, graphs, self%ru, self%ru)
+DEALLOCATE(graphs(1,1)%g)
+!---The values are copied entry by entry (gidx), so the reduced matrix must keep this CSR order
+IF(.NOT.native_matrix_cast(Ar,self%rA))CALL oft_abort('Native reduced matrix required','pinned_lu_build',__FILE__)
+IF((Ar%nnz/=nnzr).OR.ANY(Ar%kr/=self%rkr).OR.ANY(Ar%lc/=self%rlc)) &
+  CALL oft_abort('Reduced matrix structure reordered by create_matrix','pinned_lu_build',__FILE__)
+DEALLOCATE(self%rkr, self%rlc) ! create_matrix keeps its own copy
+self%inner%A=>self%rA
+IF(oft_env%head_proc)WRITE(*,'(A,I9,A,I9,A,I9,A,I10,A,I11,A)')' Pinned-DOF LU: ',npin,' of ',self%n, &
+  ' unknowns pinned; reduced system ',self%nred,' unknowns, ',nnzr,' nonzeros (full ',Af%nnz,')'
+END SUBROUTINE pinned_lu_build
+!---------------------------------------------------------------------------
+!> Apply: x_p = g_p/d_p, then the reduced solve A_ff x_f = g_f - A_fp x_p (the correction only when g_p /= 0)
+!---------------------------------------------------------------------------
+RECURSIVE SUBROUTINE pinned_lu_apply(self, u, g)
+CLASS(mugtok_pinned_lu), INTENT(inout) :: self
+CLASS(oft_vector), INTENT(inout) :: u
+CLASS(oft_vector), INTENT(inout) :: g
+CLASS(oft_native_matrix), POINTER :: Af
+REAL(r8), POINTER, DIMENSION(:) :: gv, uv, rv, vals
+INTEGER(i4) :: i, k, ip, j
+IF(.NOT.ALLOCATED(self%ifree))CALL oft_abort('Pinned-DOF LU applied before update','pinned_lu_apply',__FILE__)
+IF(.NOT.native_matrix_cast(Af,self%A))CALL oft_abort('Native matrix required','pinned_lu_apply',__FILE__)
+IF(ASSOCIATED(Af%Mfull))THEN
+  vals=>Af%Mfull
+ELSE
+  vals=>Af%M
+END IF
+NULLIFY(gv, uv, rv)
+CALL g%get_local(gv)
+ALLOCATE(uv(self%n))
+uv = 0.d0
+DO ip=1,SIZE(self%ipin)
+  uv(self%ipin(ip)) = gv(self%ipin(ip))/vals(self%kdiag(ip))
+END DO
+ALLOCATE(rv(self%nred))
+DO k=1,self%nred
+  rv(k) = gv(self%ifree(k))
+END DO
+IF(ANY(uv/=0.d0))THEN ! column coupling to nonzero pinned values
+  self%npin_corr = self%npin_corr + 1
+  DO k=1,self%nred
+    i = self%ifree(k)
+    DO j=Af%kr(i),Af%kr(i+1)-1
+      IF(self%fmap(Af%lc(j))==0)rv(k) = rv(k) - vals(j)*uv(Af%lc(j))
+    END DO
+  END DO
+END IF
+CALL self%rg%restore_local(rv)
+CALL self%ru%set(0.d0)
+CALL self%inner%apply(self%ru, self%rg)
+CALL self%ru%get_local(rv)
+DO k=1,self%nred
+  uv(self%ifree(k)) = rv(k)
+END DO
+CALL u%restore_local(uv)
+DEALLOCATE(gv, uv, rv)
+END SUBROUTINE pinned_lu_apply
+!---------------------------------------------------------------------------
+!> Delete the pinned-DOF LU and its inner solver
+!---------------------------------------------------------------------------
+SUBROUTINE pinned_lu_delete(self, propogate)
+CLASS(mugtok_pinned_lu), INTENT(inout) :: self
+LOGICAL, OPTIONAL, INTENT(in) :: propogate !< Interface only: the inner solver is always deleted
+IF(PRESENT(propogate))CONTINUE
+IF(ASSOCIATED(self%inner))THEN
+  CALL self%inner%delete(); DEALLOCATE(self%inner)
+END IF
+IF(ALLOCATED(self%ifree))THEN
+  CALL self%rA%delete(); DEALLOCATE(self%rA)
+  CALL self%ru%delete(); CALL self%rg%delete(); DEALLOCATE(self%ru, self%rg)
+  DEALLOCATE(self%ifree, self%fmap, self%ipin, self%kdiag, self%gidx)
+END IF
+IF(ASSOCIATED(self%rstitch))DEALLOCATE(self%rstitch, self%rmap)
+NULLIFY(self%A)
+END SUBROUTINE pinned_lu_delete
 !---------------------------------------------------------------------------
 !> Factorize the preconditioner now (pre%update only flags a refactor, which otherwise happens at the first
 !! application inside GMRES), so the step timers separate the factorization (LU) from the solves. Costs one

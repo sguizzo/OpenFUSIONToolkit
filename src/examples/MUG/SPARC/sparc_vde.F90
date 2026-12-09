@@ -138,6 +138,7 @@ REAL(r8) :: mf_b0 = 1.d-3 !< Relative finite-difference step of the matrix-free 
 INTEGER(i4) :: pre_freq = 1 !< VDE phase: rebuild the preconditioner every pre_freq steps (the other phases rebuild every step)
 CHARACTER(LEN=7) :: lu_package = '' !< LU package of the preconditioner ('mumps', 'umfpack', 'super', ...); empty: OFT's default
 LOGICAL :: newton_backtrack = .FALSE. !< Backtracking in the Newton solver
+LOGICAL :: lu_reduce_pinned = .FALSE. !< Leave the pinned DOFs (diagonal-only rows) out of the LU factorization (exact; mugtok_td lu_reduce_pinned)
 NAMELIST/sparc_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   F0_vac,m_i_plasma,n_offset,T_scale,T_offset, &
   t_kick_start,t_kick_dur,t_tq_start,t_tq_dur, &
@@ -151,7 +152,7 @@ NAMELIST/sparc_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   dt_adapt_kick,dt_adapt_vde,dt_adapt_tq,dt_adapt_cq,lin_its_target,dt_hist,dt_grow_steps, &
   spitzer_T_off,spitzer_fac,eta_plate_pol,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol, &
   ohmic_heating,ohmic_start_phase,ohmic_eta_implicit,T_floor, &
-  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,newton_backtrack
+  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,newton_backtrack,lu_reduce_pinned
 !------------------------------------------------------------------------------
 ! Initialize environment and read options
 !------------------------------------------------------------------------------
@@ -288,6 +289,7 @@ b_sim%ohmic = ohmic_heating
 b_sim%save_rst = .NOT.plot_only ! plot-only: do not overwrite mugtok_00000.rst
 b_sim%rst_freq = 1
 b_sim%lin_rtol = lin_rtol
+b_sim%lu_reduce_pinned = lu_reduce_pinned
 CALL b_sim%setup_mhd(equil, dt, lin_tol, nl_tol, mhd_flag, toroidal_flow=.FALSE.)
 b_sim%mug%eta = eta_reg
 b_sim%mug%D_diff(1) = 1.542d0 ! density diffusivity [m^2/s] in the plasma
@@ -303,10 +305,10 @@ IF(dyn_visc)THEN
 END IF
 b_sim%mfmat%b0 = mf_b0
 b_sim%nksolver%backtrack = newton_backtrack
-SELECT TYPE(lu_pre => b_sim%pre)
+SELECT TYPE(lu_pre => b_sim%lu)
   TYPE IS(oft_lusolver)
     IF(LEN_TRIM(lu_package)>0)lu_pre%package = lu_package
-    WRITE(*,'(2A)')' Preconditioner: full LU, package ',TRIM(lu_pre%package)
+    WRITE(*,'(2A,L2)')' Preconditioner: full LU, package ',TRIM(lu_pre%package),'; pinned DOFs left out:',lu_reduce_pinned
 END SELECT
 !---Initial n and T from tokamaker_n.prof / tokamaker_t.prof (normalized to 1 on axis); n_scale such that
 !   2*k*n*T on axis matches the equilibrium pressure. den_scale = n_scale (restart files store n/den_scale)
