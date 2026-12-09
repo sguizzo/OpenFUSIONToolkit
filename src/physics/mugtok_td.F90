@@ -943,6 +943,7 @@ IF(pre_why/='reuse')THEN
     tm(tm_jac) = tm(tm_jac) + tm_now() - t0
     t0 = tm_now()
     CALL self%pre%update(.NOT.self%pre_built) ! symbolic analysis only for the first factorization
+    CALL pre_factor_now(self)
     tm(tm_lu) = tm(tm_lu) + tm_now() - t0
     self%pre_built = .TRUE.
     self%pre_age=0
@@ -994,6 +995,7 @@ DO j = 1,4
             tm(tm_jac) = tm(tm_jac) + tm_now() - t0
             t0 = tm_now()
             CALL self%pre%update(.FALSE.)
+            CALL pre_factor_now(self)
             tm(tm_lu) = tm(tm_lu) + tm_now() - t0
             self%pre_age=1
             rebuilt = .TRUE.
@@ -1011,6 +1013,7 @@ DO j = 1,4
         tm(tm_jac) = tm(tm_jac) + tm_now() - t0
         t0 = tm_now()
         CALL self%pre%update(.FALSE.)
+        CALL pre_factor_now(self)
         tm(tm_lu) = tm(tm_lu) + tm_now() - t0
         self%pre_age=1
         rebuilt = .TRUE.
@@ -1086,8 +1089,9 @@ END IF
 !---Save the profile from this iteration to be used as the RHS in future timesteps
 CALL snapshot_f_profile(self)
 tm(tm_post) = tm_now() - t0
-!---Where the step's time went. Newton = residual evaluations (TokaMaker operator, psi_vac, MUG, F terms, rest)
-!   + LU solves/GMRES (the difference); post = equilibrium update, plasma bounds, restart file
+!---Where the step's time went. LU = factorization (forced by pre_factor_now, plus one zero solve); Newton =
+!   residual evaluations (TokaMaker operator, psi_vac, MUG, F terms) + triangular solves/GMRES (the difference);
+!   post = equilibrium update, plasma bounds, restart file
 WRITE(*,'(A,6(A,F7.2),A,I4,A,5(A,F7.2),A,2(A,F7.2))')' Step timing [s]:','  tk_update',tm(tm_tkupd), &
     '  jac',tm(tm_jac),'  LU',tm(tm_lu),'  rhs',tm(tm_rhs),'  newton',tm(tm_newton), &
     '  = residual',tm(tm_res),' (',n_res,' calls:','  tk',tm(tm_res_tk),'  vac',tm(tm_res_vac),'  mug',tm(tm_res_mug), &
@@ -2235,6 +2239,22 @@ SUBROUTINE mugtok_mfnk_update(a)
 CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Current solution vector
 CALL current_sim%mfmat%update(a)
 END SUBROUTINE mugtok_mfnk_update
+!---------------------------------------------------------------------------
+!> Factorize the preconditioner now (pre%update only flags a refactor, which otherwise happens at the first
+!! application inside GMRES), so the step timers separate the factorization (LU) from the solves. Costs one
+!! extra triangular solve of a zero right-hand side; the factorization itself is unchanged.
+!---------------------------------------------------------------------------
+SUBROUTINE pre_factor_now(self)
+CLASS(oft_mugtok_td), INTENT(inout) :: self
+CLASS(oft_vector), POINTER :: x, g
+CALL self%u%new(x)
+CALL self%u%new(g)
+CALL x%set(0.d0)
+CALL g%set(0.d0)
+CALL self%pre%apply(x, g)
+CALL x%delete(); CALL g%delete()
+DEALLOCATE(x, g)
+END SUBROUTINE pre_factor_now
 !---------------------------------------------------------------------------
 !> Wall-clock time [s] (SYSTEM_CLOCK, 64-bit counter) for the step timers
 !---------------------------------------------------------------------------
