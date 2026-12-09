@@ -104,6 +104,12 @@ contains
 end type oft_mugtok_td_mfop
 
 TYPE(oft_mugtok_td), POINTER :: current_sim => NULL() !<Current mug/tokamaker simulation object
+!---Per-step wall-clock timers [s] (reset at the start of each step, printed as the "Step timing" line)
+INTEGER(i4), PARAMETER :: ntm = 12
+INTEGER(i4), PARAMETER :: tm_tkupd=1, tm_jac=2, tm_lu=3, tm_rhs=4, tm_newton=5, tm_res_tk=6, tm_res_vac=7, &
+  tm_res_mug=8, tm_res_f=9, tm_res=10, tm_post=11, tm_rst=12
+REAL(r8) :: tm(ntm) = 0.d0 !< Accumulated wall time per category in the current step
+INTEGER(i4) :: n_res = 0 !< Residual (nlfun_apply) evaluations in the current step
 CLASS(oft_bmesh), POINTER, PUBLIC :: mesh => NULL() !< Pointer to FE mesh
 CLASS(oft_scalar_bfem), POINTER :: lag_rep => NULL()!< Pointer to single field FE representation 
 
@@ -879,6 +885,7 @@ INTEGER(4) :: i,j
 INTEGER(8) :: c_step0, c_step1, c_jac0, c_rate
 REAL(r8) :: t_step, t_jac
 LOGICAL :: rebuilt
+REAL(r8) :: t0
 CHARACTER(LEN=12) :: pre_why
 REAL(r8), pointer :: tmp_arr(:), currs_tmp(:)
 CLASS(oft_vector), pointer :: tmp_vec
@@ -893,6 +900,8 @@ IF(self%rst0_pending)THEN
 END IF
 CALL SYSTEM_CLOCK(c_step0, c_rate)
 t_jac = 0.d0
+tm = 0.d0
+n_res = 0
 rebuilt = .FALSE.
 pre_why = 'reuse'
 
@@ -902,7 +911,9 @@ pre_why = 'reuse'
 CALL xmhd_2d_freeze_eta_temp(self%mug, self%u)
 
 !Update plasma time advance operator
+t0 = tm_now()
 CALL self%tkmr%update()
+tm(tm_tkupd) = tm(tm_tkupd) + tm_now() - t0
 
 !Update timestep if it has changed: forces a rebuild of the Jacobian, the vacuum operator and the preconditioner
 IF(dt/=self%nlfun%dt)THEN
@@ -912,7 +923,9 @@ IF(dt/=self%nlfun%dt)THEN
     self%tkmr%dt=dt
     pre_why = 'dt change'
 END IF
+t0 = tm_now()
 CALL self%tkmr%update()
+tm(tm_tkupd) = tm(tm_tkupd) + tm_now() - t0
 
 !Rebuild approximate jacobian and refactor preconditioner: on the first step, on a dt change (above),
 !on request (pre_force_update), and every pre_freq steps
@@ -925,8 +938,12 @@ ELSE IF((pre_why=='reuse').AND.(self%pre_age>=MAX(1,self%pre_freq)))THEN
 END IF
 IF(pre_why/='reuse')THEN
     CALL SYSTEM_CLOCK(c_jac0)
+    t0 = tm_now()
     CALL build_mugtok_td_jacobian(self, self%nlfun%jac_op, self%u, update_vac = .TRUE.)
+    tm(tm_jac) = tm(tm_jac) + tm_now() - t0
+    t0 = tm_now()
     CALL self%pre%update(.NOT.self%pre_built) ! symbolic analysis only for the first factorization
+    tm(tm_lu) = tm(tm_lu) + tm_now() - t0
     self%pre_built = .TRUE.
     self%pre_age=0
     self%pre_force_update=.FALSE.
@@ -943,7 +960,9 @@ CALL xmhd_2d_floor_update(self%mug, .FALSE.)
 
 !Build RHS
 CALL self%tmp%add(0.d0,1.d0,self%u)
+t0 = tm_now()
 CALL apply_rhs_mugtok(self%nlfun,self%u,self%rhs)
+tm(tm_rhs) = tm(tm_rhs) + tm_now() - t0
 
 NULLIFY(currs_tmp)
 DO j = 1,4
@@ -961,15 +980,21 @@ DO j = 1,4
         CALL self%u%restore_local(currs_tmp,self%coil_ind)
     END IF
     !Run the nonlinear solver
+    t0 = tm_now()
     CALL self%nksolver%apply(self%u,self%rhs)
+    tm(tm_newton) = tm(tm_newton) + tm_now() - t0
     IF(self%nksolver%cits<0)THEN
         CALL self%u%add(0.d0,1.d0,self%tmp)
         CALL xmhd_2d_floor_update(self%mug, .TRUE.) ! raise the floor source from this attempt's flags
         !---A stale preconditioner may be the cause: refresh it and retry at the same dt first
         IF(self%pre_age>1)THEN
             WRITE(*,*)'Newton failed with a stale preconditioner; rebuilding and retrying at same dt'
+            t0 = tm_now()
             CALL build_mugtok_td_jacobian(self, self%nlfun%jac_op, self%u, update_vac = .TRUE.)
+            tm(tm_jac) = tm(tm_jac) + tm_now() - t0
+            t0 = tm_now()
             CALL self%pre%update(.FALSE.)
+            tm(tm_lu) = tm(tm_lu) + tm_now() - t0
             self%pre_age=1
             rebuilt = .TRUE.
             pre_why = 'retry'
@@ -978,13 +1003,21 @@ DO j = 1,4
         self%nlfun%dt=self%nlfun%dt/2.d0
         self%mug%dt=self%nlfun%dt
         self%tkmr%dt=self%nlfun%dt
+        t0 = tm_now()
         CALL self%tkmr%update()
+        tm(tm_tkupd) = tm(tm_tkupd) + tm_now() - t0
+        t0 = tm_now()
         CALL build_mugtok_td_jacobian(self, self%nlfun%jac_op, self%u, update_vac = .TRUE.)
+        tm(tm_jac) = tm(tm_jac) + tm_now() - t0
+        t0 = tm_now()
         CALL self%pre%update(.FALSE.)
+        tm(tm_lu) = tm(tm_lu) + tm_now() - t0
         self%pre_age=1
         rebuilt = .TRUE.
         pre_why = 'retry dt/2'
+        t0 = tm_now()
         CALL apply_rhs_mugtok(self%nlfun,self%u,self%rhs)
+        tm(tm_rhs) = tm(tm_rhs) + tm_now() - t0
         CYCLE
     ELSE
         EXIT
@@ -1022,6 +1055,7 @@ WRITE(*,'(A,ES11.4,A,I3,A,I4,A,F8.1,A,F8.1,A,I4,2A)') &
 
 !Update equilibrium object to use the coil currents (field 8) 
 !and psi (field 6 + coil vaccum flux) from the converged solution vector 
+t0 = tm_now()
 IF(self%tkmr%gs_device%ncoils > 0)THEN
     CALL self%u%get_local(currs_tmp,self%coil_ind)
     DO i=1,self%tkmr%gs_device%ncoils
@@ -1044,11 +1078,20 @@ IF(self%mhd_plasma) CALL mugtok_refresh_bounds(self, self%u)
 !---Optionally write a restart file for later plotting
 self%rst_count = self%rst_count + 1
 IF(self%save_rst .AND. MOD(self%rst_count, self%rst_freq)==0)THEN
+    tm(tm_rst) = tm_now()
     CALL mugtok_rst_save(self, time)
+    tm(tm_rst) = tm_now() - tm(tm_rst)
 END IF
 
 !---Save the profile from this iteration to be used as the RHS in future timesteps
 CALL snapshot_f_profile(self)
+tm(tm_post) = tm_now() - t0
+!---Where the step's time went. Newton = residual evaluations (TokaMaker operator, psi_vac, MUG, F terms, rest)
+!   + LU solves/GMRES (the difference); post = equilibrium update, plasma bounds, restart file
+WRITE(*,'(A,6(A,F7.2),A,I4,A,5(A,F7.2),A,2(A,F7.2))')' Step timing [s]:','  tk_update',tm(tm_tkupd), &
+    '  jac',tm(tm_jac),'  LU',tm(tm_lu),'  rhs',tm(tm_rhs),'  newton',tm(tm_newton), &
+    '  = residual',tm(tm_res),' (',n_res,' calls:','  tk',tm(tm_res_tk),'  vac',tm(tm_res_vac),'  mug',tm(tm_res_mug), &
+    '  F',tm(tm_res_f),')  + solve/gmres',tm(tm_newton)-tm(tm_res),'  |','  post',tm(tm_post),'  rst',tm(tm_rst)
 end subroutine step_mugtok_td
 
 !------------------------------------------------------
@@ -1147,6 +1190,9 @@ class(oft_vector), target, intent(inout) :: a !< Source field
 class(oft_vector), intent(inout) :: b !< Result of metric function
 class(oft_vector), pointer :: tmp_in, tmp_out
 REAL(r8), POINTER, DIMENSION(:) :: tmp_arr1, tmp_arr2, coil_arr
+REAL(r8) :: t0, t1
+t0 = tm_now()
+n_res = n_res + 1
 
 !----------------------------------------------------------------------------------------
 !Compute TokaMaker contribution (must happen first so f_scale, plasma bounds are updated)
@@ -1174,7 +1220,9 @@ IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
 END IF
 
 !Apply tokamaker LHS
+t1 = tm_now()
 CALL self%parent_sim%tkmr%apply_real(tmp_in, tmp_out) 
+tm(tm_res_tk) = tm(tm_res_tk) + tm_now() - t1
 CALL tmp_out%get_local(tmp_arr2, 1) !Put psi LHS into temp vector for adding
 
 !------------------------------------------------------
@@ -1183,6 +1231,7 @@ CALL tmp_out%get_local(tmp_arr2, 1) !Put psi LHS into temp vector for adding
 self%parent_sim%mug%nlfun%dt = self%dt !Use real timestep for LHS
 
 !---Rebuild psi_vac from input coil currents (currents from previous timestep)
+t1 = tm_now()
 IF(self%parent_sim%tkmr%gs_device%ncoils > 0)THEN
   NULLIFY(coil_arr)
   CALL a%get_local(coil_arr, self%parent_sim%coil_ind)
@@ -1190,13 +1239,18 @@ IF(self%parent_sim%tkmr%gs_device%ncoils > 0)THEN
   CALL a%restore_local(coil_arr, self%parent_sim%coil_ind)
   DEALLOCATE(coil_arr)
 END IF
+tm(tm_res_vac) = tm(tm_res_vac) + tm_now() - t1
 
 
 CALL b%set(0.d0)
+t1 = tm_now()
 CALL self%parent_sim%mug%nlfun%apply_real(a,b) !Apply MUG LHS
+tm(tm_res_mug) = tm(tm_res_mug) + tm_now() - t1
 
 !---Add F LHS in the non-MHD regions, which are currently not computed in either code
+t1 = tm_now()
 CALL add_f_terms(self, a, b, self%dt)
+tm(tm_res_f) = tm(tm_res_f) + tm_now() - t1
 NULLIFY(tmp_arr1)
 CALL b%get_local(tmp_arr1, 6)
 
@@ -1216,6 +1270,7 @@ NULLIFY(tmp_arr2)
 CALL tmp_in%delete()
 CALL tmp_out%delete()
 DEALLOCATE(tmp_in, tmp_out)
+tm(tm_res) = tm(tm_res) + tm_now() - t0
 end subroutine nlfun_apply
 
 !-------------------------------------------------------------------------------------------
@@ -2180,6 +2235,15 @@ SUBROUTINE mugtok_mfnk_update(a)
 CLASS(oft_vector), TARGET, INTENT(inout) :: a !< Current solution vector
 CALL current_sim%mfmat%update(a)
 END SUBROUTINE mugtok_mfnk_update
+!---------------------------------------------------------------------------
+!> Wall-clock time [s] (SYSTEM_CLOCK, 64-bit counter) for the step timers
+!---------------------------------------------------------------------------
+FUNCTION tm_now() RESULT(t)
+REAL(r8) :: t
+INTEGER(8) :: c, rate
+CALL SYSTEM_CLOCK(c, rate)
+t = REAL(c,8)/REAL(rate,8)
+END FUNCTION tm_now
 
 
 END MODULE mugtok_td

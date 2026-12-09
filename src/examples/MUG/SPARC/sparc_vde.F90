@@ -329,7 +329,12 @@ ALLOCATE(coil_currs_fixed(machine%ncoil_regs))
 coil_currs_fixed = equil%coil_currs
 dtc%its_target = lin_its_target
 dtc%nhist_max = dt_hist
-WRITE(*,'(A,4ES11.3)')' Shear viscosity kick/vde/tq/cq: ',(pval(visc_kick,visc_vde,visc_tq,visc_cq,i),i=1,4)
+IF(dyn_visc)THEN
+  WRITE(*,'(A,4ES11.3)')' Shear mu [kg/(m s)] kick/vde/tq/cq: ',(pval(mu_kick,mu_vde,mu_tq,mu_cq,i),i=1,4)
+  WRITE(*,'(A,4ES11.3)')' Bulk mu  [kg/(m s)] kick/vde/tq/cq: ',(pval(mu_bulk_kick,mu_bulk_vde,mu_bulk_tq,mu_bulk_cq,i),i=1,4)
+ELSE
+  WRITE(*,'(A,4ES11.3)')' Shear viscosity kick/vde/tq/cq: ',(pval(visc_kick,visc_vde,visc_tq,visc_cq,i),i=1,4)
+END IF
 WRITE(*,'(A,4ES11.3)')' Mass scale       kick/vde/tq/cq: ',(pval(mass_scale_kick,mass_scale_vde,mass_scale_tq,mass_scale_cq,i),i=1,4)
 WRITE(*,'(A,4ES11.3)')' kappa_perp       kick/vde/tq/cq: ',(pval(kappa_perp_kick,kappa_perp_vde,kappa_perp_tq,kappa_perp_cq,i),i=1,4)
 WRITE(*,'(A,L2,A,L2,A,L2,A,I2,A,ES11.3)')' Dynamic viscosity:',dyn_visc,'  hyperviscosity:',b_sim%hyper_visc, &
@@ -439,9 +444,17 @@ DO i=rst_start+1,nstep_total
     END IF
   END IF
   WRITE(*,*)"Step: ",i,"  t = ",t,"  kick_phase = ",phase,"  kappa(1) = ",b_sim%mug%kappa(1), &
-    "  kappa_par = ",b_sim%mug%kappa(1)*b_sim%mug%cond_par_ratio,"  nu(1) = ",b_sim%mug%nu(1), &
-    "  nu_bulk(1) = ",b_sim%mug%nu_bulk(1),"  mass_scale = ",b_sim%mug%m_i(1)/m_i_plasma, &
-    "  evolve_pressure = ",b_sim%mug%evolve_pressure
+    "  kappa_par = ",b_sim%mug%kappa(1)*b_sim%mug%cond_par_ratio, &
+    "  mass_scale = ",b_sim%mug%m_i(1)/m_i_plasma,"  evolve_pressure = ",b_sim%mug%evolve_pressure
+  IF(dyn_visc)THEN
+    IF(ALLOCATED(b_sim%mug%mu4))THEN
+      WRITE(*,*)"  mu(1) = ",b_sim%mug%mu(1),"  mu_bulk(1) = ",b_sim%mug%mu_bulk(1),"  mu4(1) = ",b_sim%mug%mu4(1)
+    ELSE
+      WRITE(*,*)"  mu(1) = ",b_sim%mug%mu(1),"  mu_bulk(1) = ",b_sim%mug%mu_bulk(1)
+    END IF
+  ELSE
+    WRITE(*,*)"  nu(1) = ",b_sim%mug%nu(1),"  nu_bulk(1) = ",b_sim%mug%nu_bulk(1),"  nu4(1) = ",b_sim%mug%nu4(1)
+  END IF
   WRITE(*,*)"opoint: ",b_sim%tkmr%gs_equil%o_point
   WRITE(*,*)"diverted: ",b_sim%tkmr%gs_equil%diverted
   CALL b_sim%step(coil_currs_fixed, t, dt, nl_its, l_its, nretry)
