@@ -114,7 +114,8 @@ REAL(r8) :: dt_vde = 5.d-4 !< VDE dt [s]: first VDE step on a fresh start, and t
 REAL(r8) :: dt_tq = 5.d-7 !< Thermal-quench dt [s] (with dt_adapt_tq: the starting dt)
 REAL(r8) :: dt_max_tq = -1.d0 !< With dt_adapt_tq: dt cap in the thermal quench [s]; <= 0: dt_cq
 REAL(r8) :: dt_cq = 2.5d-4 !< Current-quench dt cap [s]; the CQ starts at the thermal quench's last dt and grows toward it
-LOGICAL :: dt_adapt_kick = .FALSE. !< Adaptive dt (mug_dt_control) during the kick; the last kick step ends on the kick end
+LOGICAL :: dt_adapt_kick = .TRUE. !< Adaptive dt (mug_dt_control) during the kick, from dt_kick up to dt_max_kick; the last kick step ends on the
+  !! kick end. .FALSE.: fixed dt_kick (the core02p2 chain before 2026-12-10)
 LOGICAL :: dt_adapt_vde = .FALSE., dt_adapt_tq = .FALSE., dt_adapt_cq = .FALSE. !< Adaptive dt in the VDE / thermal / current quench
 INTEGER(i4) :: lin_its_target = 20 !< Adaptive dt: target GMRES iterations per step
 INTEGER(i4) :: dt_hist = 5 !< Adaptive dt: steps in the dt/GMRES history
