@@ -9,7 +9,7 @@
 ! (ohmic_*, evolve_pressure_*). Within the VDE the hyperviscosity can be raised at given times
 ! (t_hyper_switch) or axis heights (z_hyper_switch). Steps are shortened to end exactly on time-triggered
 ! events (switch times, TQ start and end); axis triggers act at the start of the first step after the axis
-! passes the height. Coil currents: fixed at the equilibrium values, or prescribed in time (coil_file).
+! passes the height (or falls below it, vde_down). Coil currents: fixed at the equilibrium values, or prescribed in time (coil_file).
 ! v_phi is pinned to 0. Defaults follow the v4 DIII-D #199373 chain; F0_vac, n_offset, T_scale and T_offset
 ! must be set (the case builder's mug_namelist_values.txt).
 ! Options: group &diiid_vde_options in oft.in (an unknown entry aborts).
@@ -77,8 +77,9 @@ CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = '' !< Prescribed coil currents vs ti
 !---Thermal-quench trigger
 REAL(r8) :: t_tq_start = -1.d0 !< Start of the thermal quench [s] (> 0: time trigger; on a restart after an axis-triggered TQ, set it to the
   !! TQ start time the run printed)
-REAL(r8) :: z_tq = -1.d0 !< With t_tq_start <= 0: start the thermal quench when the magnetic-axis height reaches z_tq [m] (upward VDE).
-  !! Both <= 0: no quench (the VDE runs to the end)
+REAL(r8) :: z_tq = 0.d0 !< With t_tq_start <= 0 and z_tq /= 0: start the thermal quench when the magnetic-axis height reaches z_tq [m]
+  !! (Z >= z_tq, or Z <= z_tq with vde_down). t_tq_start <= 0 and z_tq = 0: no quench (the VDE runs to the end)
+LOGICAL :: vde_down = .FALSE. !< Downward VDE: the axis-height triggers (z_tq, z_hyper_switch) fire when Z <= the height (e.g. #68677)
 REAL(r8) :: t_tq_dur = 5.d-4 !< Length of the thermal-quench phase [s]; the current quench follows
 !---Per-phase plasma parameters (_tq, _cq < 0: as the previous phase)
 REAL(r8) :: visc_vde = 1.85d0 !< Shear kinematic viscosity [m^2/s] in the VDE
@@ -91,7 +92,7 @@ REAL(r8) :: visc_hyper_tq = -1.d0, visc_hyper_cq = -1.d0
 REAL(r8) :: t_hyper_switch(4) = 0.d0 !< VDE hyperviscosity switches: switch k is reached at t >= t_hyper_switch(k) [s] or, if that is 0, when
   !! the axis height reaches z_hyper_switch(k) [m]; from then the VDE value is visc_hyper_switch(k) (mu_hyper_switch(k) with
   !! dynamic viscosity). Used entries first, in order; 0 = unused. v4 chain: Z ~0.30 m (2e-2)
-REAL(r8) :: z_hyper_switch(4) = 0.d0 !< Axis-height triggers of the switches [m] (used where t_hyper_switch(k) is 0)
+REAL(r8) :: z_hyper_switch(4) = 0.d0 !< Axis-height triggers of the switches [m] (used where t_hyper_switch(k) is 0; nonzero = used)
 REAL(r8) :: visc_hyper_switch(4) = 0.d0 !< Kinematic nu4 [m^4/s] from switch k
 REAL(r8) :: mu_hyper_switch(4) = 0.d0 !< Dynamic hyperviscosity [kg m/s] from switch k (with mu_vde > 0)
 REAL(r8) :: mu_vde = -1.d0 !< If > 0: dynamic viscosities are used instead of visc_* (xmhd_2d mu, mu_bulk, mu4; nu = mu/(m_i n)):
@@ -104,7 +105,8 @@ REAL(r8) :: mass_scale_tq = -1.d0, mass_scale_cq = -1.d0
 REAL(r8) :: kappa_perp_vde = 1.542d20 !< Cross-field thermal conductivity kappa=chi*n [1/(m s)] in the VDE
 REAL(r8) :: kappa_perp_tq = 5.d24 !< ... in the thermal quench
 REAL(r8) :: kappa_perp_cq = 1.542d20 !< ... in the current quench (v4 chain: back to the VDE value)
-REAL(r8) :: kappa_par = 1.542d24 !< Field-aligned conductivity [1/(m s)], fixed for the whole run (cond_par_ratio = kappa_par/kappa_perp)
+REAL(r8) :: kappa_par_vde = 1.542d24 !< Field-aligned conductivity [1/(m s)] in the VDE (cond_par_ratio = kappa_par/kappa_perp)
+REAL(r8) :: kappa_par_tq = -1.d0, kappa_par_cq = -1.d0 !< ... in the thermal / current quench (#68677: 2.467e23 VDE, 1.542e26 from the TQ)
 LOGICAL :: ohmic_vde = .FALSE. !< Ohmic heating eta*J^2 in the VDE (any ohmic_* creates the J_phi field)
 LOGICAL :: ohmic_tq = .TRUE. !< ... in the thermal quench
 LOGICAL :: ohmic_cq = .FALSE. !< ... in the current quench
@@ -145,11 +147,11 @@ LOGICAL :: free_F_boundary = .FALSE. !< Natural (no-current) condition for F = R
 LOGICAL :: lu_reduce_pinned = .FALSE. !< Leave the pinned DOFs (diagonal-only rows) out of the LU factorization (exact; mugtok_td lu_reduce_pinned)
 NAMELIST/diiid_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   F0_vac,n_offset,T_scale,T_offset,m_i_plasma,D_diff,coil_file, &
-  t_tq_start,z_tq,t_tq_dur, &
+  t_tq_start,z_tq,vde_down,t_tq_dur, &
   visc_vde,visc_tq,visc_cq,visc_bulk_vde,visc_bulk_tq,visc_bulk_cq, &
   visc_hyper_vde,visc_hyper_tq,visc_hyper_cq,t_hyper_switch,z_hyper_switch,visc_hyper_switch,mu_hyper_switch, &
   mu_vde,mu_tq,mu_cq,mu_bulk_vde,mu_bulk_tq,mu_bulk_cq,mu_hyper_vde,mu_hyper_tq,mu_hyper_cq, &
-  mass_scale_vde,mass_scale_tq,mass_scale_cq,kappa_perp_vde,kappa_perp_tq,kappa_perp_cq,kappa_par, &
+  mass_scale_vde,mass_scale_tq,mass_scale_cq,kappa_perp_vde,kappa_perp_tq,kappa_perp_cq,kappa_par_vde,kappa_par_tq,kappa_par_cq, &
   ohmic_vde,ohmic_tq,ohmic_cq,evolve_pressure_vde,evolve_pressure_tq,evolve_pressure_cq, &
   dt_start,dt_vde,dt_tq,dt_max_tq,dt_cq,dt_adapt_vde,dt_adapt_tq,dt_adapt_cq,lin_its_target,dt_hist,dt_grow_steps, &
   spitzer_T_off,spitzer_fac,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol,ohmic_eta_implicit,T_floor, &
@@ -166,7 +168,7 @@ IF((F0_vac <= 0.d0).OR.(n_offset <= 0.d0).OR.(T_scale <= 0.d0).OR.(T_offset <= 0
   CALL oft_abort('Set F0_vac, n_offset, T_scale and T_offset (> 0) in diiid_vde_options','diiid_vde',__FILE__)
 dyn_visc = (mu_vde > 0.d0)
 DO i=1,SIZE(t_hyper_switch)
-  IF((t_hyper_switch(i) > 0.d0) .AND. (z_hyper_switch(i) > 0.d0)) &
+  IF((t_hyper_switch(i) > 0.d0) .AND. (z_hyper_switch(i) /= 0.d0)) &
     CALL oft_abort('hyperviscosity switch with both t_hyper_switch and z_hyper_switch set','diiid_vde',__FILE__)
   IF(i > 1)THEN
     IF(sw_used(i) .AND. .NOT.sw_used(i-1)) &
@@ -239,8 +241,9 @@ ELSE
 END IF
 WRITE(*,'(A,3ES11.3)')' Mass scale       vde/tq/cq: ',(pval(mass_scale_vde,mass_scale_tq,mass_scale_cq,i),i=2,4)
 WRITE(*,'(A,3ES11.3)')' kappa_perp       vde/tq/cq: ',(pval(kappa_perp_vde,kappa_perp_tq,kappa_perp_cq,i),i=2,4)
-WRITE(*,'(A,3L2,A,3L2,A,ES11.3)')' Ohmic heating vde/tq/cq:',ohmic_vde,ohmic_tq,ohmic_cq, &
-  '  evolve_pressure vde/tq/cq:',evolve_pressure_vde,evolve_pressure_tq,evolve_pressure_cq,'  kappa_par:',kappa_par
+WRITE(*,'(A,3ES11.3)')' kappa_par        vde/tq/cq: ',(pval(kappa_par_vde,kappa_par_tq,kappa_par_cq,i),i=2,4)
+WRITE(*,'(A,3L2,A,3L2,A,L2)')' Ohmic heating vde/tq/cq:',ohmic_vde,ohmic_tq,ohmic_cq, &
+  '  evolve_pressure vde/tq/cq:',evolve_pressure_vde,evolve_pressure_tq,evolve_pressure_cq,'  downward VDE (vde_down):',vde_down
 DO i=1,SIZE(t_hyper_switch)
   IF(.NOT.sw_used(i))EXIT
   IF(t_hyper_switch(i) > 0.d0)THEN
@@ -253,10 +256,10 @@ DO i=1,SIZE(t_hyper_switch)
 END DO
 IF(t_tq_start > 0.d0)THEN
   WRITE(*,'(A,ES12.4,A,ES12.4,A)')' Thermal quench from t =',t_tq_start,' s for',t_tq_dur,' s, then the current quench'
-ELSE IF(z_tq > 0.d0)THEN
+ELSE IF(z_tq /= 0.d0)THEN
   WRITE(*,'(A,F8.4,A,ES12.4,A)')' Thermal quench when the axis reaches Z =',z_tq,' m, for',t_tq_dur,' s, then the current quench'
 ELSE
-  WRITE(*,'(A)')' No thermal quench (t_tq_start, z_tq <= 0): VDE only'
+  WRITE(*,'(A)')' No thermal quench (t_tq_start <= 0, z_tq = 0): VDE only'
 END IF
 !------------------------------------------------------------------------------
 ! Plot-only mode, restart
@@ -285,8 +288,8 @@ DO i=rst_start+1,nstep_total
       IF(t >= t_tq_start*(1.d0-1.d-12))THEN
         tq_on = .TRUE.; t_tq_begin = t_tq_start
       END IF
-    ELSE IF(z_tq > 0.d0)THEN
-      IF(z_ax >= z_tq)THEN
+    ELSE IF(z_tq /= 0.d0)THEN
+      IF(axis_reached(z_tq))THEN
         tq_on = .TRUE.; t_tq_begin = t
         WRITE(*,'(A,ES16.8,A,F8.4,A)')' Thermal quench triggered at t =',t,' s (axis Z =',z_ax, &
           ' m); to restart after this point set t_tq_start to this time'
@@ -306,7 +309,7 @@ DO i=rst_start+1,nstep_total
     IF(t_hyper_switch(k) > 0.d0)THEN
       IF(t >= t_hyper_switch(k)*(1.d0-1.d-12)) sw_on(k) = .TRUE.
     ELSE
-      IF(z_ax >= z_hyper_switch(k)) sw_on(k) = .TRUE.
+      IF(axis_reached(z_hyper_switch(k))) sw_on(k) = .TRUE.
     END IF
   END DO
   nsw = 0
@@ -443,7 +446,7 @@ END SELECT
 END FUNCTION pval
 !---------------------------------------------------------------------------
 !> Set the plasma (region 1) coefficients of phase ph: viscosities (kinematic, or dynamic with mu_vde > 0),
-!! ion mass, kappa_perp (kappa_par fixed), Ohmic heating and pressure-conserving density diffusion
+!! ion mass, kappa_perp and kappa_par, Ohmic heating and pressure-conserving density diffusion
 !---------------------------------------------------------------------------
 SUBROUTINE set_phase_coefs(ph)
 INTEGER(i4), INTENT(in) :: ph
@@ -457,7 +460,7 @@ IF(dyn_visc)THEN
 END IF
 b_sim%mug%m_i(1) = m_i_plasma*pval(mass_scale_vde, mass_scale_tq, mass_scale_cq, ph)
 b_sim%mug%kappa(1) = pval(kappa_perp_vde, kappa_perp_tq, kappa_perp_cq, ph)
-b_sim%mug%cond_par_ratio = kappa_par/b_sim%mug%kappa(1)
+b_sim%mug%cond_par_ratio = pval(kappa_par_vde, kappa_par_tq, kappa_par_cq, ph)/b_sim%mug%kappa(1)
 SELECT CASE(ph)
 CASE(2)
   b_sim%mug%ohmic = ohmic_vde; b_sim%mug%evolve_pressure = evolve_pressure_vde
@@ -472,8 +475,19 @@ END SUBROUTINE set_phase_coefs
 !---------------------------------------------------------------------------
 LOGICAL FUNCTION sw_used(k)
 INTEGER(i4), INTENT(in) :: k
-sw_used = (t_hyper_switch(k) > 0.d0) .OR. (z_hyper_switch(k) > 0.d0)
+sw_used = (t_hyper_switch(k) > 0.d0) .OR. (z_hyper_switch(k) /= 0.d0)
 END FUNCTION sw_used
+!---------------------------------------------------------------------------
+!> The magnetic axis has reached height zt (from below, or from above with vde_down)
+!---------------------------------------------------------------------------
+LOGICAL FUNCTION axis_reached(zt)
+REAL(r8), INTENT(in) :: zt
+IF(vde_down)THEN
+  axis_reached = (z_ax <= zt)
+ELSE
+  axis_reached = (z_ax >= zt)
+END IF
+END FUNCTION axis_reached
 !---------------------------------------------------------------------------
 !> VDE hyperviscosity with the switches in effect (the TQ/CQ fall back to it)
 !---------------------------------------------------------------------------
