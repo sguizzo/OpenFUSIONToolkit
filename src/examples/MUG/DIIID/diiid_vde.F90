@@ -115,7 +115,8 @@ LOGICAL :: evolve_pressure_tq = .TRUE. !< ... in the thermal quench
 LOGICAL :: evolve_pressure_cq = .FALSE. !< ... in the current quench
 !---Per-phase time steps
 REAL(r8) :: dt_start = 1.d-5 !< First VDE dt on a fresh start [s] (a restart keeps the restart file's dt)
-REAL(r8) :: dt_vde = 1.d-4 !< VDE dt cap [s] (the adaptive dt grows toward it from dt_start)
+REAL(r8) :: dt_vde = 2.5d-4 !< VDE dt cap [s] (the adaptive dt grows toward it from dt_start). 1e-4 (the v4 stage-1 value) left the
+  !! controller at 6-8 GMRES its per step, far below lin_its_target (2026-12-10); 2.5e-4 as the later DIII-D stages
 REAL(r8) :: dt_tq = 1.d-6 !< Thermal-quench dt [s] (with dt_adapt_tq: the starting dt)
 REAL(r8) :: dt_max_tq = 2.d-5 !< With dt_adapt_tq: dt cap in the thermal quench [s]; <= 0: dt_cq
 REAL(r8) :: dt_cq = 2.5d-4 !< Current-quench dt cap [s]; the CQ starts at the thermal quench's last dt and grows toward it
