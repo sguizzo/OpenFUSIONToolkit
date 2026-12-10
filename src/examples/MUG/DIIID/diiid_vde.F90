@@ -221,7 +221,14 @@ CALL mug_init_nT(b_sim, n_offset, T_scale, T_offset, n_scale)
 !---Coil currents: equilibrium values, or the coil_file table (step() overwrites equil%coil_currs: keep a copy)
 ALLOCATE(coil_currs(machine%ncoil_regs))
 coil_currs = equil%coil_currs
-IF(LEN_TRIM(coil_file) > 0) CALL coils%read(coil_file, machine%ncoil_regs)
+IF(LEN_TRIM(coil_file) > 0)THEN
+  CALL coils%read(coil_file, machine%ncoil_regs)
+  IF(rst_start <= 0 .AND. .NOT.plot_only)THEN ! fresh start: begin from the table's t = 0 currents (as the old driver)
+    CALL coils%eval(0.d0, coil_currs)
+    CALL b_sim%set_coils(coil_currs)
+    WRITE(*,'(A)')' Coil currents set from coil_file at t = 0'
+  END IF
+END IF
 dtc%its_target = lin_its_target
 dtc%nhist_max = dt_hist
 IF(dyn_visc)THEN
