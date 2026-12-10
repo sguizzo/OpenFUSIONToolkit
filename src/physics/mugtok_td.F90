@@ -1190,18 +1190,17 @@ CALL tmp_in%set(0.d0)
 CALL tmp_out%set(0.d0)
 
 ! Extract component 6 from a and put into component 1 of tmp_in
+! (get_local allocates an unassociated pointer: every array fetched here is deallocated after use)
 NULLIFY(tmp_arr2)
 CALL a%get_local(tmp_arr2, 6)
 CALL tmp_in%restore_local(tmp_arr2, 1)
-CALL a%restore_local(tmp_arr2, 6)  ! 
+DEALLOCATE(tmp_arr2)
 
 ! Extract the coil-current block (coil_ind) from a and put into component 2 of tmp_in
-NULLIFY(tmp_arr2)
 IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
     CALL a%get_local(tmp_arr2, self%parent_sim%coil_ind)
     CALL tmp_in%restore_local(tmp_arr2, 2)
-    CALL a%restore_local(tmp_arr2, self%parent_sim%coil_ind)
-    NULLIFY(tmp_arr2)
+    DEALLOCATE(tmp_arr2)
 END IF
 
 !Compute TokaMaker RHS
@@ -1214,13 +1213,13 @@ CALL self%parent_sim%tkmr%gs_device%zerob_bc%apply(tmp_out) !Apply BCs
 CALL tmp_out%get_local(tmp_arr2, 1)
 tmp_arr1 = tmp_arr1 + tmp_arr2
 CALL b%restore_local(tmp_arr1, 6)
-NULLIFY(tmp_arr1)
+DEALLOCATE(tmp_arr1, tmp_arr2)
 
 ! Extract component 2 from tmp_out and put in the coil-current block
 IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
     CALL tmp_out%get_local(tmp_arr2, 2)
     CALL b%restore_local(tmp_arr2, self%parent_sim%coil_ind)
-    NULLIFY(tmp_arr2)
+    DEALLOCATE(tmp_arr2)
 END IF
 
 ! Cleanup
@@ -1259,12 +1258,12 @@ END IF
 CALL tmp_in%set(0.d0)
 CALL tmp_out%set(0.d0)
 CALL tmp_in%restore_local(tmp_arr2, 1) !Put current psi into tokamaker vector
-NULLIFY(tmp_arr2)
+DEALLOCATE(tmp_arr2) ! (get_local allocates an unassociated pointer: free every fetched array)
 
 IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
     CALL a%get_local(tmp_arr2, self%parent_sim%coil_ind)
     CALL tmp_in%restore_local(tmp_arr2, 2) !Put coil currents into tokamaker vector
-    NULLIFY(tmp_arr2)
+    DEALLOCATE(tmp_arr2)
 END IF
 
 !Apply tokamaker LHS
@@ -1307,12 +1306,14 @@ CALL b%get_local(tmp_arr1, 6)
 !------------------------------------------------------
 tmp_arr1 = tmp_arr1 + tmp_arr2
 CALL b%restore_local(tmp_arr1, 6)
-NULLIFY(tmp_arr2, tmp_arr1)
+DEALLOCATE(tmp_arr2, tmp_arr1)
 
 ! Put coil current RHS into the coil-current block
-CALL tmp_out%get_local(tmp_arr2, 2)
-CALL b%restore_local(tmp_arr2, self%parent_sim%coil_ind)
-NULLIFY(tmp_arr2)
+IF (self%parent_sim%tkmr%gs_device%ncoils > 0) THEN
+    CALL tmp_out%get_local(tmp_arr2, 2)
+    CALL b%restore_local(tmp_arr2, self%parent_sim%coil_ind)
+    DEALLOCATE(tmp_arr2)
+END IF
 
 ! Cleanup
 CALL tmp_in%delete()
@@ -1554,11 +1555,11 @@ DEALLOCATE(cell_b_dofs, basis_vals, basis_grads, by_weights_loc, ff)
 DEALLOCATE(elist)
 !---Overwrite the F0-node residual with the computed value
 by_res(F0) = F0_res
-CALL a%restore_local(psi_weights, 6)
+DEALLOCATE(psi_weights, pvac) ! read-only copies (get_local allocated them)
 END BLOCK
 END IF
 CALL b%restore_local(by_res, 7)
-CALL a%restore_local(by_weights, 7)
+DEALLOCATE(by_res, by_weights) ! by_weights: read-only copy of field 7
 end subroutine add_f_terms
 
 
@@ -1921,8 +1922,7 @@ DO i=1,self%mug%fe_rep%nfields
     NULLIFY(tmp)
     CALL self%u%get_local(tmp, i)
     CALL mug_vec%restore_local(tmp, i)
-    CALL self%u%restore_local(tmp, i)
-    NULLIFY(tmp)
+    DEALLOCATE(tmp) ! get_local allocated it
 END DO
 !---Write via the MUG restart functionality (handles the composite FE layout)
 WRITE(rst_char,'(I5.5)') self%rst_count

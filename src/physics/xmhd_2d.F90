@@ -2717,7 +2717,7 @@ IF(oft_env%head_proc)THEN
   CALL hdf5_write(t,filename,'t')
   CALL hdf5_write(dt,filename,'dt')
 END IF
-NULLIFY(psi_tmp, psi_vac_tmp)
+DEALLOCATE(psi_tmp, psi_vac_tmp) ! get_local allocated them
 DEBUG_STACK_POP
 end subroutine rst_save
 
