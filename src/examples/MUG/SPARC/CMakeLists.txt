@@ -1,7 +1,5 @@
 # SPARC 2D hot VDE (settle, kick, VDE, thermal quench, current quench) with oft_mugtok_td
-# Shared driver helpers: adaptive dt controller, initial n/T profiles
-add_library( mug_driver_common STATIC mug_dt_control.F90 mug_driver_init.F90 )
-target_link_libraries( mug_driver_common ${OFT_LIBS} ${EXT_LIBS} )
+# Shared helpers: ../tokamak_common (library mug_driver_common)
 oft_add_exe( sparc_vde.F90 )
 target_link_libraries( sparc_vde mug_driver_common )
 install(FILES oft.in DESTINATION examples/MUG/SPARC COMPONENT examples)
