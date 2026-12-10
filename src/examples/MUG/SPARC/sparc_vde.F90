@@ -362,7 +362,11 @@ DO i=rst_start+1,nstep_total
       b_sim%pre_freq = 1
       dt_adapt_on = dt_adapt_cq
     END SELECT
-    IF(phase_prev < 0 .AND. rst_start > 0) dt = dt_rst ! resuming: keep the restart file's dt
+    !---Resuming: keep the restart file's dt, unless this first step starts the thermal quench (the restart sits on the
+    !   TQ start, e.g. an axis trigger already met): then the TQ's own starting dt
+    IF(phase_prev < 0 .AND. rst_start > 0)THEN
+      IF(.NOT.((phase == 3) .AND. (ABS(t-t_tq_begin) <= 1.d-9*MAX(ABS(t),1.d-12)))) dt = dt_rst
+    END IF
     dt_stop_ref = dt
     phase_prev = phase
     nsw_prev = nsw
