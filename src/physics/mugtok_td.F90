@@ -71,6 +71,7 @@ LOGICAL :: pre_force_update = .FALSE. !< Force a Jacobian/preconditioner rebuild
 INTEGER(i4) :: pre_age = 0 !< Number of steps since the approximate Jacobian/preconditioner was last rebuilt
 LOGICAL :: pre_rebuilt = .FALSE. !< Output of step: the accepted step started with (or was retried with) a freshly rebuilt preconditioner; used by the drivers' adaptive dt controller (mug_dt_control) to keep steps with an aging LU out of its GMRES history
 LOGICAL :: lu_reduce_pinned = .FALSE. !< Full-LU preconditioner on the unpinned unknowns only (mugtok_pinned_lu): rows of the approximate Jacobian that hold only their diagonal (Dirichlet-pinned DOFs: velocities/n/T/W outside the MHD region, v_phi without toroidal flow, ...) are solved directly and left out of the factorization; exact, same preconditioner as the full LU. Set before setup_mhd
+CHARACTER(LEN=OFT_PATH_SLEN) :: lu_dump_file = '' !< With lu_reduce_pinned: write the reduced matrix of the first factorization to this Matrix Market file (debug/benchmark; empty = off). Set before setup_mhd
 CLASS(oft_solver), POINTER :: lu => NULL() !< The LU solver itself (self%pre, or the inner solver of the pinned-DOF reduction): set its package here
 LOGICAL :: use_full_lu = .TRUE. !< In MHD-plasma mode, use a complete LU of the coupled Jacobian (default) instead of per-field block-Jacobi (one LU per field block; less memory, poorer linear convergence in the stiff near-ideal regime). Set before setup_mhd
 REAL(r8) :: lin_rtol = 1.d-14 !< Relative tolerance of the linear (GMRES) solve inside Newton: it stops when |r| < lin_tol (absolute) or |r|/|r0| < lin_rtol, whichever comes first (inexact Newton). The default leaves only the absolute tolerance active; e.g. 1e-6 lets an inexact preconditioner (spatial block-Jacobi) stop once the linear residual is a small fraction of the current |F|. Set before calling setup_mhd
@@ -121,6 +122,7 @@ TYPE, EXTENDS(oft_solver) :: mugtok_pinned_lu
   INTEGER(i4) :: n = 0 !< Size of the full system
   INTEGER(i4) :: nred = 0 !< Size of the reduced system
   INTEGER(i4) :: npin_corr = 0 !< Applications with a nonzero pinned right-hand side (column correction done)
+  CHARACTER(LEN=OFT_PATH_SLEN) :: dump_file = '' !< Write the reduced matrix to this Matrix Market file once (empty = off)
   INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: rkr => NULL(), rlc => NULL() !< Reduced CSR structure (only while building)
   INTEGER(i4), ALLOCATABLE :: ifree(:) !< Full index of each reduced unknown
   INTEGER(i4), ALLOCATABLE :: fmap(:) !< Reduced index of each full unknown (0 = pinned)
@@ -524,6 +526,7 @@ ELSE IF(self%lu_reduce_pinned)THEN
     SELECT TYPE(this=>self%pre)
       TYPE IS(mugtok_pinned_lu)
         CALL create_native_pre(this%inner, "lu")
+        this%dump_file = self%lu_dump_file
         self%lu=>this%inner
     END SELECT
 ELSE
@@ -2326,6 +2329,10 @@ IF(.NOT.native_matrix_cast(Ar,self%rA))CALL oft_abort('Native reduced matrix req
 DO k=1,SIZE(self%gidx)
   Ar%M(k) = vals(self%gidx(k))
 END DO
+IF(LEN_TRIM(self%dump_file) > 0)THEN ! once: the reduced matrix of the first factorization
+  CALL pinned_lu_dump(self, Ar)
+  self%dump_file = ''
+END IF
 CALL self%inner%update(newpat)
 END SUBROUTINE pinned_lu_update
 !---------------------------------------------------------------------------
@@ -2433,6 +2440,26 @@ self%inner%A=>self%rA
 IF(oft_env%head_proc)WRITE(*,'(A,I9,A,I9,A,I9,A,I10,A,I11,A)')' Pinned-DOF LU: ',npin,' of ',self%n, &
   ' unknowns pinned; reduced system ',self%nred,' unknowns, ',nnzr,' nonzeros (full ',Af%nnz,')'
 END SUBROUTINE pinned_lu_build
+!---------------------------------------------------------------------------
+!> Write the reduced matrix in Matrix Market coordinate format (real general, 1-based, full precision)
+!---------------------------------------------------------------------------
+SUBROUTINE pinned_lu_dump(self, Ar)
+CLASS(mugtok_pinned_lu), INTENT(in) :: self
+CLASS(oft_native_matrix), INTENT(in) :: Ar
+INTEGER(i4) :: io, i, k
+OPEN(NEWUNIT=io, FILE=TRIM(self%dump_file), STATUS='replace', ACTION='write')
+WRITE(io,'(A)')'%%MatrixMarket matrix coordinate real general'
+WRITE(io,'(A)')'% mugtok_td pinned-DOF reduced approximate Jacobian (lu_dump_file)'
+WRITE(io,'(3I12)')Ar%nr, Ar%nc, Ar%nnz
+DO i=1,Ar%nr
+  DO k=Ar%kr(i),Ar%kr(i+1)-1
+    WRITE(io,'(2I10,ES25.16E3)')i, Ar%lc(k), Ar%M(k)
+  END DO
+END DO
+CLOSE(io)
+IF(oft_env%head_proc)WRITE(*,'(4A,I10,A,I11,A)')' Pinned-DOF LU: reduced matrix written to ',TRIM(self%dump_file), &
+  ' (Matrix Market, ',' n =',Ar%nr,', nnz =',Ar%nnz,')'
+END SUBROUTINE pinned_lu_dump
 !---------------------------------------------------------------------------
 !> Apply: x_p = g_p/d_p, then the reduced solve A_ff x_f = g_f - A_fp x_p (the correction only when g_p /= 0)
 !---------------------------------------------------------------------------
