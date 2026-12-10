@@ -141,7 +141,9 @@ REAL(r8) :: lin_rtol = 1.d-14 !< Relative GMRES tolerance (whichever is met firs
 REAL(r8) :: nl_tol = 5.d-5 !< Absolute Newton tolerance on |F|
 REAL(r8) :: mf_b0 = 1.d-3 !< Relative finite-difference step of the matrix-free Jacobian
 INTEGER(i4) :: pre_freq = 1 !< VDE phase: rebuild the preconditioner every pre_freq steps (the other phases rebuild every step)
-CHARACTER(LEN=7) :: lu_package = 'mumps' !< LU package of the preconditioner ('mumps', 'mkl', ...); empty: OFT's default
+CHARACTER(LEN=9) :: lu_package = 'mumps' !< LU package of the preconditioner ('mumps', 'strumpack', 'mkl', 'umfpack', ...); empty: OFT's default (mkl > umfpack > mumps > ... > strumpack)
+CHARACTER(LEN=4) :: lu_compression = '' !< STRUMPACK only: compression of the factors ('blr', 'hss'; empty = none)
+REAL(r8) :: lu_comp_rel_tol = -1.d0 !< STRUMPACK only: relative compression tolerance (<= 0: STRUMPACK default)
 LOGICAL :: newton_backtrack = .FALSE. !< Backtracking in the Newton solver
 LOGICAL :: free_F_boundary = .FALSE. !< Natural (no-current) condition for F = R B_phi on the outer mesh boundary, which conserves the
   !! domain's toroidal flux, instead of the default fixed F (fixed TF current, M3D-C1 iconst_bz = 1); core02p2 chain stages 0-2: free
@@ -156,7 +158,7 @@ NAMELIST/diiid_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   ohmic_vde,ohmic_tq,ohmic_cq,evolve_pressure_vde,evolve_pressure_tq,evolve_pressure_cq, &
   dt_start,dt_vde,dt_tq,dt_max_tq,dt_cq,dt_adapt_vde,dt_adapt_tq,dt_adapt_cq,lin_its_target,dt_hist,dt_grow_steps, &
   spitzer_T_off,spitzer_fac,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol,ohmic_eta_implicit,T_floor, &
-  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,newton_backtrack,lu_reduce_pinned,free_F_boundary
+  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,lu_compression,lu_comp_rel_tol,newton_backtrack,lu_reduce_pinned,free_F_boundary
 !------------------------------------------------------------------------------
 ! Initialize environment and read options
 !------------------------------------------------------------------------------
@@ -217,6 +219,13 @@ b_sim%nksolver%backtrack = newton_backtrack
 SELECT TYPE(lu_pre => b_sim%lu)
   TYPE IS(oft_lusolver)
     IF(LEN_TRIM(lu_package)>0)lu_pre%package = lu_package
+#ifdef HAVE_STRUMPACK
+    IF(TRIM(lu_compression)=='blr') lu_pre%strumpack_struct%comp_type = 2
+    IF(TRIM(lu_compression)=='hss') lu_pre%strumpack_struct%comp_type = 1
+    IF(lu_comp_rel_tol > 0.d0) lu_pre%strumpack_struct%comp_rel_tol = lu_comp_rel_tol
+#else
+    IF(LEN_TRIM(lu_compression)>0) CALL oft_abort('lu_compression needs OFT built with STRUMPACK','driver',__FILE__)
+#endif
     WRITE(*,'(2A,L2)')' Preconditioner: full LU, package ',TRIM(lu_pre%package),'; pinned DOFs left out:',lu_reduce_pinned
 END SELECT
 !---Initial n and T (n_scale from the axis pressure balance; den_scale = n_scale)
