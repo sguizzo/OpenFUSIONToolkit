@@ -141,6 +141,8 @@ REAL(r8) :: mf_b0 = 1.d-3 !< Relative finite-difference step of the matrix-free 
 INTEGER(i4) :: pre_freq = 1 !< VDE phase: rebuild the preconditioner every pre_freq steps (the other phases rebuild every step)
 CHARACTER(LEN=7) :: lu_package = '' !< LU package of the preconditioner ('mumps', 'umfpack', 'super', ...); empty: OFT's default
 LOGICAL :: newton_backtrack = .FALSE. !< Backtracking in the Newton solver
+LOGICAL :: free_F_boundary = .FALSE. !< Natural (no-current) condition for F = R B_phi on the outer mesh boundary, which conserves the
+  !! domain's toroidal flux, instead of the default fixed F (fixed TF current, M3D-C1 iconst_bz = 1); core02p2 chain stages 0-2: free
 LOGICAL :: lu_reduce_pinned = .FALSE. !< Leave the pinned DOFs (diagonal-only rows) out of the LU factorization (exact; mugtok_td lu_reduce_pinned)
 NAMELIST/sparc_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   F0_vac,m_i_plasma,n_offset,T_scale,T_offset, &
@@ -155,7 +157,7 @@ NAMELIST/sparc_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   dt_adapt_kick,dt_adapt_vde,dt_adapt_tq,dt_adapt_cq,lin_its_target,dt_hist,dt_grow_steps, &
   spitzer_T_off,spitzer_fac,eta_plate_pol,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol, &
   ohmic_heating,ohmic_start_phase,ohmic_eta_implicit,T_floor, &
-  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,newton_backtrack,lu_reduce_pinned
+  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,newton_backtrack,lu_reduce_pinned,free_F_boundary
 !------------------------------------------------------------------------------
 ! Initialize environment and read options
 !------------------------------------------------------------------------------
@@ -198,6 +200,8 @@ b_sim%lin_rtol = lin_rtol
 b_sim%lu_reduce_pinned = lu_reduce_pinned
 CALL b_sim%setup_mhd(equil, dt, lin_tol, nl_tol, mhd_flag, toroidal_flow=.FALSE.)
 b_sim%mug%eta = eta_reg
+IF(free_F_boundary) b_sim%mug%by_bc = .FALSE. ! natural F condition on the outer boundary (setup pins F there)
+WRITE(*,'(A,L2)')' F = R B_phi free on the outer boundary (free_F_boundary):',free_F_boundary
 b_sim%mug%D_diff(1) = 1.542d0 ! density diffusivity [m^2/s] in the plasma
 b_sim%mug%T_floor = T_floor
 b_sim%mug%ohmic_eta_implicit = ohmic_eta_implicit
