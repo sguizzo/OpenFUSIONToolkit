@@ -6,6 +6,7 @@
 * STRUMPACK sparse (multifrontal) LU solver interface for the Open FUSION Toolkit
 *----------------------------------------------------------------------------*/
 #ifdef HAVE_STRUMPACK
+#include <chrono>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -144,6 +145,8 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
             if ( !*f_factors ) *f_factors = new factors_t;
             factors_t *f = *f_factors;
             const bool full = ( iopt == 1 ) || !f->sp || !( f->opts == o );
+            /* EXPERIMENTAL (mugtok_cleanup debug timing): wall time of the setup/value update and the factorization */
+            auto t_up0 = std::chrono::steady_clock::now();
             if ( full ) {
                 if ( !setup_solver(f, o) ) {
                     f->sp.reset();
@@ -169,7 +172,14 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
                 }
                 f->sp->update_matrix_values(n, rowptr, colind, values, false);
             }
+            auto t_up1 = std::chrono::steady_clock::now();
             ReturnCode ierr = f->sp->factor();
+            auto t_up2 = std::chrono::steady_clock::now();
+            if ( o.verbose ) {
+                std::cout << "# OFT-STRUMPACK timing: " << ( full ? "set_csr_matrix+reorder" : "update_matrix_values" ) << " = "
+                          << std::chrono::duration<double>(t_up1 - t_up0).count() << " s, factor() = "
+                          << std::chrono::duration<double>(t_up2 - t_up1).count() << " s" << std::endl;
+            }
             if ( ierr != ReturnCode::SUCCESS ) {
                 std::cerr << "STRUMPACK factorization failed: " << ierr << std::endl;
                 *info = 1;
