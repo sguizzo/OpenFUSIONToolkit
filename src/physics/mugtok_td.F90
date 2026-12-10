@@ -2540,7 +2540,29 @@ CALL g%set(0.d0)
 CALL self%pre%apply(x, g)
 CALL x%delete(); CALL g%delete()
 DEALLOCATE(x, g)
+CALL lu_status_check(self)
 END SUBROUTINE pre_factor_now
+!---------------------------------------------------------------------------
+!> Report the MUMPS status of the last factorization (oft_lu does not check it): an error (INFOG(1) < 0) or warning
+!! (> 0), and the delayed pivots (INFOG(13)) and null pivots (INFOG(28)) that signal a degraded factorization
+!---------------------------------------------------------------------------
+SUBROUTINE lu_status_check(self)
+CLASS(oft_mugtok_td), INTENT(inout) :: self
+IF(.NOT.ASSOCIATED(self%lu))RETURN
+SELECT TYPE(lu=>self%lu)
+  TYPE IS(oft_lusolver)
+#ifdef HAVE_MUMPS
+    IF(lu%package(1:5)=='mumps')THEN
+      IF(lu%mumps_struct%infog(1)/=0 .OR. lu%mumps_struct%infog(13)>0 .OR. lu%mumps_struct%infog(28)>0)THEN
+        WRITE(*,'(A,I6,A,I10,A,I10,A,I10)')' MUMPS status: INFOG(1) =',lu%mumps_struct%infog(1),'  INFOG(2) =', &
+          lu%mumps_struct%infog(2),'  delayed pivots INFOG(13) =',lu%mumps_struct%infog(13), &
+          '  null pivots INFOG(28) =',lu%mumps_struct%infog(28)
+      END IF
+      IF(lu%mumps_struct%infog(1)<0)CALL oft_warn('MUMPS factorization failed (INFOG(1) < 0): the preconditioner is invalid')
+    END IF
+#endif
+END SELECT
+END SUBROUTINE lu_status_check
 !---------------------------------------------------------------------------
 !> Wall-clock time [s] (SYSTEM_CLOCK, 64-bit counter) for the step timers
 !---------------------------------------------------------------------------
