@@ -148,6 +148,7 @@ LOGICAL :: lu_verbose = .FALSE. !< STRUMPACK only: print its factorization/solve
 LOGICAL :: newton_backtrack = .FALSE. !< Backtracking in the Newton solver
 LOGICAL :: free_F_boundary = .FALSE. !< Natural (no-current) condition for F = R B_phi on the outer mesh boundary, which conserves the
   !! domain's toroidal flux, instead of the default fixed F (fixed TF current, M3D-C1 iconst_bz = 1); core02p2 chain stages 0-2: free
+LOGICAL :: lu_symm_pattern = .FALSE. !< With lu_reduce_pinned: pad the reduced LU matrix to a symmetric pattern (mugtok_td lu_symm_pattern; for STRUMPACK)
 LOGICAL :: lu_reduce_pinned = .FALSE. !< Leave the pinned DOFs (diagonal-only rows) out of the LU factorization (exact; mugtok_td lu_reduce_pinned)
 NAMELIST/diiid_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   F0_vac,n_offset,T_scale,T_offset,m_i_plasma,D_diff,coil_file, &
@@ -159,7 +160,7 @@ NAMELIST/diiid_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   ohmic_vde,ohmic_tq,ohmic_cq,evolve_pressure_vde,evolve_pressure_tq,evolve_pressure_cq, &
   dt_start,dt_vde,dt_tq,dt_max_tq,dt_cq,dt_adapt_vde,dt_adapt_tq,dt_adapt_cq,lin_its_target,dt_hist,dt_grow_steps, &
   spitzer_T_off,spitzer_fac,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol,ohmic_eta_implicit,T_floor, &
-  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,lu_compression,lu_comp_rel_tol,lu_verbose,newton_backtrack,lu_reduce_pinned,free_F_boundary
+  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,lu_compression,lu_comp_rel_tol,lu_verbose,newton_backtrack,lu_reduce_pinned,lu_symm_pattern,free_F_boundary
 !------------------------------------------------------------------------------
 ! Initialize environment and read options
 !------------------------------------------------------------------------------
@@ -200,6 +201,7 @@ b_sim%save_rst = .NOT.plot_only ! plot-only: do not overwrite mugtok_00000.rst
 b_sim%rst_freq = 1
 b_sim%lin_rtol = lin_rtol
 b_sim%lu_reduce_pinned = lu_reduce_pinned
+b_sim%lu_symm_pattern = lu_symm_pattern
 CALL b_sim%setup_mhd(equil, dt, lin_tol, nl_tol, mhd_flag, toroidal_flow=.FALSE.)
 b_sim%mug%eta = eta_reg
 IF(free_F_boundary) b_sim%mug%by_bc = .FALSE. ! natural F condition on the outer boundary (setup pins F there)

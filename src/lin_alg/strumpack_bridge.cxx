@@ -42,7 +42,7 @@ struct factors_t {
     int n = 0;
     int nnz = 0;
     options_t opts = {};
-    bool symm = false; /* EXPERIMENTAL: pattern structurally symmetric (checked once, with OFT_STRUMPACK_NO_MATCHING) */
+    bool symm = false; /* EXPERIMENTAL: pattern structurally symmetric (checked once at the full setup) */
 };
 
 /* EXPERIMENTAL (mugtok_cleanup): OFT_STRUMPACK_NO_MATCHING=1 turns off MC64 matching/scaling. Each value update then
@@ -178,7 +178,7 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
                     *info = -1;
                     return;
                 }
-                f->symm = no_matching() && pattern_symmetric(n, rowptr, colind);
+                f->symm = pattern_symmetric(n, rowptr, colind); /* matching (when on) clears it inside STRUMPACK */
                 if ( o.verbose ) std::cout << "# OFT-STRUMPACK: matching " << ( no_matching() ? "OFF" : "on" )
                                            << ", symmetric pattern passed: " << ( f->symm ? "yes" : "no" ) << std::endl;
                 f->sp->set_csr_matrix(n, rowptr, colind, values, f->symm);

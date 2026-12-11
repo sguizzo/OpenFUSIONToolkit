@@ -71,6 +71,7 @@ LOGICAL :: pre_force_update = .FALSE. !< Force a Jacobian/preconditioner rebuild
 INTEGER(i4) :: pre_age = 0 !< Number of steps since the approximate Jacobian/preconditioner was last rebuilt
 LOGICAL :: pre_rebuilt = .FALSE. !< Output of step: the accepted step started with (or was retried with) a freshly rebuilt preconditioner; used by the drivers' adaptive dt controller (mug_dt_control) to keep steps with an aging LU out of its GMRES history
 LOGICAL :: lu_reduce_pinned = .FALSE. !< Full-LU preconditioner on the unpinned unknowns only (mugtok_pinned_lu): rows of the approximate Jacobian that hold only their diagonal (Dirichlet-pinned DOFs: velocities/n/T/W outside the MHD region, v_phi without toroidal flow, ...) are solved directly and left out of the factorization; exact, same preconditioner as the full LU. Set before setup_mhd
+LOGICAL :: lu_symm_pattern = .FALSE. !< With lu_reduce_pinned: pad the reduced matrix to a structurally symmetric pattern (explicit zeros at the missing transpose positions, ~6% more entries on the SPARC VDE: the J_phi block mask is unsymmetric). Lets STRUMPACK skip its per-update symmetrize_sparsity; exact (same values). Set before setup_mhd
 CHARACTER(LEN=OFT_PATH_SLEN) :: lu_dump_file = '' !< With lu_reduce_pinned: write the reduced matrix of the first factorization to this Matrix Market file (debug/benchmark; empty = off). Set before setup_mhd
 CLASS(oft_solver), POINTER :: lu => NULL() !< The LU solver itself (self%pre, or the inner solver of the pinned-DOF reduction): set its package here
 LOGICAL :: use_full_lu = .TRUE. !< In MHD-plasma mode, use a complete LU of the coupled Jacobian (default) instead of per-field block-Jacobi (one LU per field block; less memory, poorer linear convergence in the stiff near-ideal regime). Set before setup_mhd
@@ -122,13 +123,14 @@ TYPE, EXTENDS(oft_solver) :: mugtok_pinned_lu
   INTEGER(i4) :: n = 0 !< Size of the full system
   INTEGER(i4) :: nred = 0 !< Size of the reduced system
   INTEGER(i4) :: npin_corr = 0 !< Applications with a nonzero pinned right-hand side (column correction done)
+  LOGICAL :: symm_pattern = .FALSE. !< Pad the reduced pattern to structural symmetry (zeros where only the transpose exists)
   CHARACTER(LEN=OFT_PATH_SLEN) :: dump_file = '' !< Write the reduced matrix to this Matrix Market file once (empty = off)
   INTEGER(i4), POINTER, CONTIGUOUS, DIMENSION(:) :: rkr => NULL(), rlc => NULL() !< Reduced CSR structure (only while building)
   INTEGER(i4), ALLOCATABLE :: ifree(:) !< Full index of each reduced unknown
   INTEGER(i4), ALLOCATABLE :: fmap(:) !< Reduced index of each full unknown (0 = pinned)
   INTEGER(i4), ALLOCATABLE :: ipin(:) !< Full indices of the pinned unknowns
   INTEGER(i4), ALLOCATABLE :: kdiag(:) !< Position of each pinned unknown's diagonal in the full matrix values
-  INTEGER(i4), ALLOCATABLE :: gidx(:) !< Position in the full matrix values of each reduced matrix entry
+  INTEGER(i4), ALLOCATABLE :: gidx(:) !< Position in the full matrix values of each reduced matrix entry (0 = symmetry padding, value 0)
 CONTAINS
   PROCEDURE :: apply => pinned_lu_apply
   PROCEDURE :: update => pinned_lu_update
@@ -527,6 +529,7 @@ ELSE IF(self%lu_reduce_pinned)THEN
       TYPE IS(mugtok_pinned_lu)
         CALL create_native_pre(this%inner, "lu")
         this%dump_file = self%lu_dump_file
+        this%symm_pattern = self%lu_symm_pattern
         self%lu=>this%inner
     END SELECT
 ELSE
@@ -2326,8 +2329,13 @@ IF(rebuild)THEN
 END IF
 !---Copy the reduced values
 IF(.NOT.native_matrix_cast(Ar,self%rA))CALL oft_abort('Native reduced matrix required','pinned_lu_update',__FILE__)
+!$omp parallel do
 DO k=1,SIZE(self%gidx)
-  Ar%M(k) = vals(self%gidx(k))
+  IF(self%gidx(k)>0)THEN
+    Ar%M(k) = vals(self%gidx(k))
+  ELSE
+    Ar%M(k) = 0.d0
+  END IF
 END DO
 IF(LEN_TRIM(self%dump_file) > 0)THEN ! once: the reduced matrix of the first factorization
   CALL pinned_lu_dump(self, Ar)
@@ -2411,6 +2419,7 @@ DO i=1,self%n
   self%rkr(self%fmap(i)+1) = nnzr + 1
 END DO
 DEALLOCATE(pinned)
+IF(self%symm_pattern)CALL pinned_lu_symmetrize(self, nnzr)
 !---Reduced vectors and matrix
 IF(.NOT.ASSOCIATED(self%rstitch))THEN
   ALLOCATE(self%rstitch, self%rmap)
@@ -2440,6 +2449,82 @@ self%inner%A=>self%rA
 IF(oft_env%head_proc)WRITE(*,'(A,I9,A,I9,A,I9,A,I10,A,I11,A)')' Pinned-DOF LU: ',npin,' of ',self%n, &
   ' unknowns pinned; reduced system ',self%nred,' unknowns, ',nnzr,' nonzeros (full ',Af%nnz,')'
 END SUBROUTINE pinned_lu_build
+!---------------------------------------------------------------------------
+!> Pad the reduced CSR structure (rkr, rlc, gidx; columns sorted per row) to the pattern of A + A^T. Added entries get
+!! gidx = 0 (value 0). nnzr is updated
+!---------------------------------------------------------------------------
+SUBROUTINE pinned_lu_symmetrize(self, nnzr)
+CLASS(mugtok_pinned_lu), INTENT(inout) :: self
+INTEGER(i4), INTENT(inout) :: nnzr
+INTEGER(i4), ALLOCATABLE :: tkr(:), tlc(:), tpos(:), nkr(:), nlc(:), ngidx(:)
+INTEGER(i4) :: i, j, k, a, b, ea, eb, n, nnew, nadd
+n = self%nred
+!---Transpose pattern (rows of A^T = columns of A; columns come out sorted)
+ALLOCATE(tkr(n+1), tlc(nnzr), tpos(n))
+tkr = 0
+DO k=1,nnzr
+  tkr(self%rlc(k)+1) = tkr(self%rlc(k)+1) + 1
+END DO
+tkr(1) = 1
+DO i=1,n
+  tkr(i+1) = tkr(i+1) + tkr(i)
+END DO
+tpos = tkr(1:n)
+DO i=1,n
+  DO k=self%rkr(i),self%rkr(i+1)-1
+    j = self%rlc(k)
+    tlc(tpos(j)) = i
+    tpos(j) = tpos(j) + 1
+  END DO
+END DO
+DEALLOCATE(tpos)
+!---Union row by row (two sorted lists): count, then fill
+ALLOCATE(nkr(n+1))
+nkr(1) = 1
+DO i=1,n
+  a = self%rkr(i); ea = self%rkr(i+1); b = tkr(i); eb = tkr(i+1); nnew = 0
+  DO WHILE((a<ea).OR.(b<eb))
+    IF(b>=eb)THEN
+      a = a + 1
+    ELSE IF(a>=ea)THEN
+      b = b + 1
+    ELSE IF(self%rlc(a)<tlc(b))THEN
+      a = a + 1
+    ELSE IF(self%rlc(a)>tlc(b))THEN
+      b = b + 1
+    ELSE
+      a = a + 1; b = b + 1
+    END IF
+    nnew = nnew + 1
+  END DO
+  nkr(i+1) = nkr(i) + nnew
+END DO
+ALLOCATE(nlc(nkr(n+1)-1), ngidx(nkr(n+1)-1))
+DO i=1,n
+  a = self%rkr(i); ea = self%rkr(i+1); b = tkr(i); eb = tkr(i+1); k = nkr(i)
+  DO WHILE((a<ea).OR.(b<eb))
+    IF(b>=eb)THEN ! only A entries left
+      nlc(k) = self%rlc(a); ngidx(k) = self%gidx(a); a = a + 1
+    ELSE IF(a>=ea)THEN ! only transpose entries left: padding
+      nlc(k) = tlc(b); ngidx(k) = 0; b = b + 1
+    ELSE IF(self%rlc(a)<tlc(b))THEN
+      nlc(k) = self%rlc(a); ngidx(k) = self%gidx(a); a = a + 1
+    ELSE IF(self%rlc(a)>tlc(b))THEN
+      nlc(k) = tlc(b); ngidx(k) = 0; b = b + 1
+    ELSE ! in both
+      nlc(k) = self%rlc(a); ngidx(k) = self%gidx(a); a = a + 1; b = b + 1
+    END IF
+    k = k + 1
+  END DO
+END DO
+nadd = nkr(n+1) - 1 - nnzr
+DEALLOCATE(tkr, tlc, self%rkr, self%rlc, self%gidx)
+ALLOCATE(self%rkr(n+1), self%rlc(SIZE(nlc)), self%gidx(SIZE(nlc)))
+self%rkr = nkr; self%rlc = nlc; self%gidx = ngidx
+DEALLOCATE(nkr, nlc, ngidx)
+nnzr = nnzr + nadd
+IF(oft_env%head_proc)WRITE(*,'(A,I10,A)')' Pinned-DOF LU: symmetric pattern, ',nadd,' zero entries added'
+END SUBROUTINE pinned_lu_symmetrize
 !---------------------------------------------------------------------------
 !> Write the reduced matrix in Matrix Market coordinate format (real general, 1-based, full precision)
 !---------------------------------------------------------------------------
