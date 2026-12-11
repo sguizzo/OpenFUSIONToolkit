@@ -27,11 +27,12 @@ struct options_t {
     int max_rank;
     int min_sep_size;
     int verbose;
+    int matching;
     double rel_tol;
     double abs_tol;
     bool operator==(const options_t& o) const {
         return comp_type == o.comp_type && leaf_size == o.leaf_size && max_rank == o.max_rank
-            && min_sep_size == o.min_sep_size && verbose == o.verbose
+            && min_sep_size == o.min_sep_size && verbose == o.verbose && matching == o.matching
             && rel_tol == o.rel_tol && abs_tol == o.abs_tol;
     }
 };
@@ -45,13 +46,9 @@ struct factors_t {
     bool symm = false; /* EXPERIMENTAL: pattern structurally symmetric (checked once at the full setup) */
 };
 
-/* EXPERIMENTAL (mugtok_cleanup): OFT_STRUMPACK_NO_MATCHING=1 turns off MC64 matching/scaling. Each value update then
-   skips apply_matching, and with a structurally symmetric pattern also symmetrize_sparsity (~4.6 s of serial work per
+/* EXPERIMENTAL (mugtok_cleanup): matching = 0 turns off MC64 matching/scaling. Each value update then skips
+   apply_matching, and with a structurally symmetric pattern also symmetrize_sparsity (~3.7 s of serial work per
    refactorization on the MUG SPARC matrix). Less robust pivoting: STRUMPACK pivots only within fronts. */
-static bool no_matching() {
-    const char *e = std::getenv("OFT_STRUMPACK_NO_MATCHING");
-    return e && e[0] == '1';
-}
 
 /* Is the CSR pattern structurally symmetric? (columns sorted per row; unsorted rows only give false negatives) */
 static bool pattern_symmetric(int n, const int *rowptr, const int *colind) {
@@ -92,7 +89,7 @@ static bool setup_solver(factors_t *f, const options_t& o) {
     if ( o.min_sep_size > 0 ) opts.set_compression_min_sep_size(o.min_sep_size);
     /* Single application of the (approximate) factorization, no outer iterative solver */
     opts.set_Krylov_solver(KrylovSolver::DIRECT);
-    if ( no_matching() ) opts.set_matching(MatchingJob::NONE);
+    if ( o.matching == 0 ) opts.set_matching(MatchingJob::NONE);
     f->opts = o;
     return true;
 }
@@ -133,7 +130,7 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
                        factors_t **f_factors,
                        int comp_type, double rel_tol, double abs_tol,
                        int leaf_size, int max_rank, int min_sep_size,
-                       int verbose, int *info)
+                       int verbose, int matching, int *info)
 /*
 * This routine can be called from Fortran.
 *
@@ -163,7 +160,7 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
 *
 */
 {
-    const options_t o = {comp_type, leaf_size, max_rank, min_sep_size, verbose, rel_tol, abs_tol};
+    const options_t o = {comp_type, leaf_size, max_rank, min_sep_size, verbose, matching, rel_tol, abs_tol};
     *info = 0;
     try {
         if ( iopt == 1 || iopt == 3 ) { /* LU decomposition */
@@ -179,7 +176,7 @@ oft_strumpack_sparse_c(int iopt, int n, int nnz, int nrhs,
                     return;
                 }
                 f->symm = pattern_symmetric(n, rowptr, colind); /* matching (when on) clears it inside STRUMPACK */
-                if ( o.verbose ) std::cout << "# OFT-STRUMPACK: matching " << ( no_matching() ? "OFF" : "on" )
+                if ( o.verbose ) std::cout << "# OFT-STRUMPACK: matching " << ( o.matching == 0 ? "OFF" : "on" )
                                            << ", symmetric pattern passed: " << ( f->symm ? "yes" : "no" ) << std::endl;
                 f->sp->set_csr_matrix(n, rowptr, colind, values, f->symm);
                 f->n = n;

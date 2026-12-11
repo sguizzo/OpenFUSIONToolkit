@@ -113,6 +113,8 @@ TYPE :: strumpack_struc
   INTEGER(i4) :: max_rank = -1 !< Maximum rank of compressed blocks
   INTEGER(i4) :: min_sep_size = -1 !< Minimum separator size for compression
   LOGICAL :: verbose = .FALSE. !< Print STRUMPACK compression/factorization information
+  LOGICAL :: matching = .TRUE. !< MC64 matching + scaling before the factorization (STRUMPACK default). EXPERIMENTAL
+  !! (mugtok_cleanup): .FALSE. skips it, and its serial redo on every refactorization; pivoting is then only within fronts
   REAL(r8) :: comp_rel_tol = -1.d0 !< Relative compression tolerance
   REAL(r8) :: comp_abs_tol = -1.d0 !< Absolute compression tolerance
   TYPE(C_PTR) :: f_factors = C_NULL_PTR !< STRUMPACK factorization pointer
@@ -302,7 +304,7 @@ INTERFACE
 !------------------------------------------------------------------------------
   SUBROUTINE oft_strumpack_sparse(iopt,n,nnz,nrhs,values,colind,rowptr,b,ldb, &
     f_factors,comp_type,rel_tol,abs_tol,leaf_size,max_rank,min_sep_size, &
-    verbose,info) BIND(C,NAME="oft_strumpack_sparse_c")
+    verbose,matching,info) BIND(C,NAME="oft_strumpack_sparse_c")
   IMPORT c_int, c_double, c_ptr
   INTEGER(c_int), VALUE, INTENT(in) :: iopt !< Operation control (1 -> performs LU decomposition for the
   !! first time, 2 -> performs solve, 3 -> refactor matrix with the
@@ -323,6 +325,7 @@ INTERFACE
   INTEGER(c_int), VALUE, INTENT(in) :: max_rank !< Maximum rank of compressed blocks (<=0 -> default)
   INTEGER(c_int), VALUE, INTENT(in) :: min_sep_size !< Minimum separator size for compression (<=0 -> default)
   INTEGER(c_int), VALUE, INTENT(in) :: verbose !< Print STRUMPACK information (0 -> no, 1 -> yes)
+  INTEGER(c_int), VALUE, INTENT(in) :: matching !< MC64 matching + scaling (0 -> off, 1 -> on [default])
   INTEGER(c_int), INTENT(out) :: info !< Solver return status (0 -> success)
   END SUBROUTINE oft_strumpack_sparse
 #endif
@@ -865,6 +868,7 @@ IF(oft_debug_print(1))THEN
     WRITE(*,'(2X,A,I6)')     '- Leaf size:   ',self%strumpack_struct%leaf_size
     WRITE(*,'(2X,A,I6)')     '- Max rank:    ',self%strumpack_struct%max_rank
     WRITE(*,'(2X,A,I6)')     '- Min sep size:',self%strumpack_struct%min_sep_size
+    WRITE(*,'(2X,A,L2)')     '- Matching:    ',self%strumpack_struct%matching
   END IF
 #endif
 END IF
@@ -930,6 +934,11 @@ IF(ierr==0)THEN
   CALL xml_read_content(current_node,self%verbose,iostat=ierr)
   IF(ierr/=0)CALL oft_xml_abort("Error reading `verbose` node","strumpack_setup_xml",__FILE__)
 END IF
+CALL xml_get_element(strumpack_node,"matching",current_node,ierr)
+IF(ierr==0)THEN
+  CALL xml_read_content(current_node,self%matching,iostat=ierr)
+  IF(ierr/=0)CALL oft_xml_abort("Error reading `matching` node","strumpack_setup_xml",__FILE__)
+END IF
 DEBUG_STACK_POP
 end subroutine strumpack_setup_xml
 !------------------------------------------------------------------------------
@@ -975,11 +984,11 @@ IF(mode==4)THEN
   idummy=0
   CALL oft_strumpack_sparse(mode,0,0,0,values,idummy,idummy,b,1,self%f_factors, &
     self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
-    self%min_sep_size,MERGE(1,0,self%verbose),info)
+    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,self%matching),info)
 ELSE
   CALL oft_strumpack_sparse(mode,n,nnz,nrhs,values,self%lc,self%kr,b,ldb,self%f_factors, &
     self%comp_type,self%comp_rel_tol,self%comp_abs_tol,self%leaf_size,self%max_rank, &
-    self%min_sep_size,MERGE(1,0,self%verbose),info)
+    self%min_sep_size,MERGE(1,0,self%verbose),MERGE(1,0,self%matching),info)
 END IF
 DEBUG_STACK_POP
 END SUBROUTINE strumpack_sparse_call
