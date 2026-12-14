@@ -149,6 +149,7 @@ LOGICAL :: free_F_boundary = .FALSE. !< Natural (no-current) condition for F = R
   !! domain's toroidal flux, instead of the default fixed F (fixed TF current, M3D-C1 iconst_bz = 1); core02p2 chain stages 0-2: free
 CHARACTER(LEN=OFT_PATH_SLEN) :: lu_dump_file = '' !< With lu_reduce_pinned: write the first reduced LU matrix to this Matrix Market file (benchmarks)
 LOGICAL :: lu_symm_pattern = .TRUE. !< With lu_reduce_pinned and lu_package = 'strumpack' (ignored otherwise): pad the reduced LU matrix to a symmetric pattern, so STRUMPACK skips re-symmetrizing it on every refactorization (mugtok_td lu_symm_pattern; exact)
+INTEGER(i4) :: nl_noise_test = 0 !< DIAGNOSTIC: test the Newton residual for roundoff noise after each of the first nl_noise_test converged steps (mugtok_td nl_noise_test); 0 = off
 LOGICAL :: lu_reduce_pinned = .TRUE. !< Leave the pinned DOFs (diagonal-only rows) out of the LU factorization (exact; mugtok_td lu_reduce_pinned; 2.2x faster factorization, half the memory on SPARC)
 LOGICAL :: lu_matching = .FALSE. !< lu_package = 'strumpack': MC64 matching + scaling (.FALSE.: skipped, saves ~2.6 s serial per refactorization on SPARC; pivoting only within fronts. EXPERIMENTAL, check GMRES counts on hard states)
 NAMELIST/sparc_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
@@ -164,7 +165,8 @@ NAMELIST/sparc_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   dt_adapt_kick,dt_adapt_vde,dt_adapt_tq,dt_adapt_cq,lin_its_target,dt_hist,dt_grow_steps, &
   spitzer_T_off,spitzer_fac,eta_plate_pol,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol, &
   ohmic_heating,ohmic_start_phase,ohmic_eta_implicit,T_floor, &
-  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,lu_compression,lu_comp_rel_tol,lu_verbose,newton_backtrack,lu_reduce_pinned,lu_symm_pattern,lu_matching,free_F_boundary,lu_dump_file
+  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,lu_compression,lu_comp_rel_tol,lu_verbose,newton_backtrack,lu_reduce_pinned,lu_symm_pattern,lu_matching,free_F_boundary,lu_dump_file, &
+  nl_noise_test
 !------------------------------------------------------------------------------
 ! Initialize environment and read options
 !------------------------------------------------------------------------------
@@ -206,6 +208,7 @@ b_sim%rst_freq = 1
 b_sim%lin_rtol = lin_rtol
 b_sim%lu_reduce_pinned = lu_reduce_pinned
 b_sim%lu_symm_pattern = lu_symm_pattern .AND. (TRIM(lu_package)=='strumpack') ! MUMPS gains nothing from the padding
+b_sim%nl_noise_test = nl_noise_test
 b_sim%lu_dump_file = lu_dump_file
 CALL b_sim%setup_mhd(equil, dt, lin_tol, nl_tol, mhd_flag, toroidal_flow=.FALSE.)
 b_sim%mug%eta = eta_reg

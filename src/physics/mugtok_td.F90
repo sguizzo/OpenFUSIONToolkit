@@ -74,6 +74,7 @@ LOGICAL :: lu_reduce_pinned = .FALSE. !< Full-LU preconditioner on the unpinned 
 LOGICAL :: lu_symm_pattern = .FALSE. !< With lu_reduce_pinned: pad the reduced matrix to a structurally symmetric pattern (explicit zeros at the missing transpose positions, ~6% more entries on the SPARC VDE: the J_phi block mask is unsymmetric). Lets STRUMPACK skip its per-update symmetrize_sparsity; exact (same values). Set before setup_mhd
 CHARACTER(LEN=OFT_PATH_SLEN) :: lu_dump_file = '' !< With lu_reduce_pinned: write the reduced matrix of the first factorization to this Matrix Market file (debug/benchmark; empty = off). Set before setup_mhd
 CLASS(oft_solver), POINTER :: lu => NULL() !< The LU solver itself (self%pre, or the inner solver of the pinned-DOF reduction): set its package here
+INTEGER(i4) :: nl_noise_test = 0 !< DIAGNOSTIC: after each of the first nl_noise_test converged steps, re-evaluate the Newton residual F = A(u) - rhs at the converged u and at u*(1 + eps*r) (r uniform in [-1,1]) for eps = 0, 1e-15 ... 1e-9, and print |F(u+du) - F(u)| per field block. Noise in F shows as a change that stays near |F| independent of eps; a smooth F gives a change proportional to eps. Costs 8 residual evaluations per tested step; 0 = off
 LOGICAL :: use_full_lu = .TRUE. !< In MHD-plasma mode, use a complete LU of the coupled Jacobian (default) instead of per-field block-Jacobi (one LU per field block; less memory, poorer linear convergence in the stiff near-ideal regime). Set before setup_mhd
 REAL(r8) :: lin_rtol = 1.d-14 !< Relative tolerance of the linear (GMRES) solve inside Newton: it stops when |r| < lin_tol (absolute) or |r|/|r0| < lin_rtol, whichever comes first (inexact Newton). The default leaves only the absolute tolerance active; e.g. 1e-6 lets an inexact preconditioner (spatial block-Jacobi) stop once the linear residual is a small fraction of the current |F|. Set before calling setup_mhd
 
@@ -1073,6 +1074,12 @@ DO j = 1,4
     END IF
 END DO
 
+!---DIAGNOSTIC (nl_noise_test): is the residual at the converged state smooth or noisy?
+IF((j<=4).AND.(self%nl_noise_test>0))THEN
+    self%nl_noise_test = self%nl_noise_test - 1
+    CALL mugtok_noise_test(self)
+END IF
+
 nl_its=self%nksolver%nlits
 lin_its=self%nksolver%lits
 
@@ -1147,6 +1154,85 @@ SELECT TYPE(this=>self%pre)
     IF(this%npin_corr>0)WRITE(*,'(A,I6)')' Pinned-DOF LU: applications with nonzero pinned RHS (cumulative):',this%npin_corr
 END SELECT
 end subroutine step_mugtok_td
+
+!------------------------------------------------------------------------------
+!> DIAGNOSTIC (nl_noise_test): evaluate the Newton residual F(x) = A(x) - rhs (as nksolver_apply, BCs included)
+!! at the converged state u, and at u*(1 + eps*r) with one fixed random r in [-1,1] per unknown, for
+!! eps = 0 (same state again: determinism), 1e-15 ... 1e-9. Prints |F(u)| and |F(u*(1+eps*r)) - F(u)| per field
+!! block. A smooth residual gives a change proportional to eps; roundoff noise gives a change of the size of the
+!! floor that does not shrink with eps. The last evaluation is at u again, so the state-dependent side data
+!! (psi_vac, plasma bounds, f_scale) are left as the step had them. Serial (one MPI rank) only.
+!------------------------------------------------------------------------------
+subroutine mugtok_noise_test(self)
+CLASS(oft_mugtok_td), target, intent(inout) :: self
+CLASS(oft_vector), POINTER :: f0, f1, up
+REAL(r8), POINTER, DIMENSION(:) :: ua, pa, fa
+REAL(r8), ALLOCATABLE :: r(:), nf0(:), ndf(:)
+REAL(r8), PARAMETER :: eps_list(8) = [0.d0, 1.d-15, 1.d-14, 1.d-13, 1.d-12, 1.d-11, 1.d-10, 1.d-9]
+CHARACTER(LEN=6), PARAMETER :: fname(7) = ['n     ','v_R   ','v_phi ','v_Z   ','T     ','psi   ','F     ']
+CHARACTER(LEN=6) :: lab
+INTEGER(i4) :: k, ib, nb
+nb = self%u%nblocks
+CALL self%u%new(f0)
+CALL self%u%new(f1)
+CALL self%u%new(up)
+ALLOCATE(nf0(nb), ndf(nb))
+!---F at the converged state
+CALL noise_resid(self%u, f0)
+DO ib=1,nb
+    nf0(ib) = blk_norm(f0, ib)
+END DO
+NULLIFY(ua, pa)
+CALL self%u%get_local(ua)
+ALLOCATE(r(SIZE(ua)), pa(SIZE(ua)))
+CALL RANDOM_NUMBER(r)
+r = 2.d0*r - 1.d0
+WRITE(*,'(A,ES11.4,A,ES11.4,A,I3,A)')' Noise test: dt =',self%nlfun%dt,'  |F(u)| =',SQRT(f0%dot(f0)),'  (',nb,' blocks)'
+WRITE(*,'(A)',ADVANCE='NO')'   block           '
+DO ib=1,nb
+    lab = 'blk   '
+    IF(ib<=7) lab = fname(ib)
+    IF(ib==self%coil_ind) lab = 'coils '
+    IF((ib>7).AND.(ib/=self%coil_ind)) WRITE(lab,'(A,I2)')'blk',ib
+    WRITE(*,'(A11)',ADVANCE='NO')lab
+END DO
+WRITE(*,*)
+WRITE(*,'(A)',ADVANCE='NO')'   |F(u)|          '
+WRITE(*,'(*(ES11.3))')nf0
+!---Perturbed states
+DO k=1,SIZE(eps_list)
+    pa = ua*(1.d0 + eps_list(k)*r)
+    CALL up%restore_local(pa)
+    CALL noise_resid(up, f1)
+    CALL f1%add(1.d0,-1.d0,f0)
+    DO ib=1,nb
+        ndf(ib) = blk_norm(f1, ib)
+    END DO
+    WRITE(*,'(A,ES8.1,A,ES10.3,A)',ADVANCE='NO')'   eps',eps_list(k),' |dF|',SQRT(f1%dot(f1)),' :'
+    WRITE(*,'(*(ES11.3))')ndf
+END DO
+!---Leave the side data (psi_vac, bounds, f_scale) at the converged state
+CALL noise_resid(self%u, f1)
+CALL f0%delete(); CALL f1%delete(); CALL up%delete()
+DEALLOCATE(f0, f1, up, ua, pa, r, nf0, ndf)
+contains
+subroutine noise_resid(x, v)
+CLASS(oft_vector), INTENT(inout) :: x, v
+CALL self%nlfun%apply(x, v)
+CALL v%add(1.d0, -1.d0, self%rhs)
+IF(ASSOCIATED(self%nksolver%bc)) CALL self%nksolver%bc%apply(v)
+end subroutine noise_resid
+function blk_norm(v, iblk) result(nrm)
+CLASS(oft_vector), INTENT(inout) :: v
+INTEGER(i4), INTENT(in) :: iblk
+REAL(r8) :: nrm
+REAL(r8), POINTER, DIMENSION(:) :: a
+NULLIFY(a)
+CALL v%get_local(a, iblk)
+nrm = SQRT(SUM(a**2))
+DEALLOCATE(a)
+end function blk_norm
+end subroutine mugtok_noise_test
 
 !------------------------------------------------------
 !Compute the RHS of the coupled MUG + TokaMaker system 
