@@ -904,7 +904,7 @@ DO ic=1,mesh%nc
     psi_dof = eqpsi(gd)
     in_plasma = gs_test_bounds(eq, coord(1:2)) .AND. (psi_dof > eq%plasma_bounds(1))
     IF(in_plasma)THEN
-      f_vals(gd) = SQRT(f_scale_i*eq%I%f(psi_dof) + F0_val**2)
+      f_vals(gd) = SIGN(1.d0,F0_val)*SQRT(f_scale_i*eq%I%f(psi_dof) + F0_val**2) ! F carries the sign of F0 (as TokaMaker's signed branch)
       p_eq = p_scale_i*eq%P%f(psi_dof)/mu0
     ELSE
       f_vals(gd) = F0_val

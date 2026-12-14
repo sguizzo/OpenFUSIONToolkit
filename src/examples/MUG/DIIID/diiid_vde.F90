@@ -41,6 +41,7 @@ LOGICAL, ALLOCATABLE, DIMENSION(:) :: mhd_flag
 CHARACTER(LEN=80), ALLOCATABLE, DIMENSION(:) :: cond_names
 INTEGER(i4), ALLOCATABLE, DIMENSION(:) :: cond_reg
 REAL(r8) :: n_scale
+REAL(r8), POINTER, DIMENSION(:) :: f_chk => NULL() !< F (field 7) of a restart, for the sign check against F0_vac
 !---Time stepping state
 REAL(r8) :: t = 0.d0, dt = 1.d-5
 REAL(r8) :: dt_rst = -1.d0 !< dt read from the restart file
@@ -67,7 +68,7 @@ INTEGER(i4) :: nstep_total = 100000 !< Last step index of the run
 LOGICAL :: plot_only = .FALSE. !< Set up, convert the mugtok_*.rst files in the folder to XDMF output, and stop
 REAL(r8) :: dt_min_frac = 0.001953125d0 !< Stop the run once retries cut dt below dt_min_frac times the dt at phase entry (<= 0: off)
 !---Equilibrium, profiles, coils (from the case builder; no defaults)
-REAL(r8) :: F0_vac = -1.d0 !< Vacuum F0 = R*B_phi [T m] outside the plasma (#199373: 3.5966; sign not used)
+REAL(r8) :: F0_vac = 0.d0 !< Vacuum F0 = R*B_phi [T m] outside the plasma, SIGNED (the B_T direction; use the g-file's rcentr*bcentr, e.g. #93204: -3.018; 0 = unset)
 REAL(r8) :: n_offset = -1.d0 !< Density outside the plasma [m^-3] (> 0); n = n_offset + n_scale*nhat inside (n_scale from the axis pressure balance)
 REAL(r8) :: T_scale = -1.d0 !< Temperature scale [eV]: T = T_offset + T_scale*That inside the plasma
 REAL(r8) :: T_offset = -1.d0 !< Temperature outside the plasma [eV]
@@ -170,8 +171,8 @@ OPEN(NEWUNIT=io_unit,FILE=oft_env%ifile)
 READ(io_unit,diiid_vde_options,IOSTAT=ierr)
 CLOSE(io_unit)
 IF(ierr>0)CALL oft_abort('Error reading diiid_vde_options (unknown or malformed entry)','diiid_vde',__FILE__)
-IF((F0_vac <= 0.d0).OR.(n_offset <= 0.d0).OR.(T_scale <= 0.d0).OR.(T_offset <= 0.d0)) &
-  CALL oft_abort('Set F0_vac, n_offset, T_scale and T_offset (> 0) in diiid_vde_options','diiid_vde',__FILE__)
+IF((F0_vac == 0.d0).OR.(n_offset <= 0.d0).OR.(T_scale <= 0.d0).OR.(T_offset <= 0.d0)) &
+  CALL oft_abort('Set F0_vac (signed, /= 0), n_offset, T_scale and T_offset (> 0) in diiid_vde_options','diiid_vde',__FILE__)
 dyn_visc = (mu_vde > 0.d0)
 DO i=1,SIZE(t_hyper_switch)
   IF((t_hyper_switch(i) > 0.d0) .AND. (z_hyper_switch(i) /= 0.d0)) &
@@ -287,6 +288,11 @@ IF(plot_only)THEN
 END IF
 IF(rst_start > 0)THEN
   CALL b_sim%restart(rst_start, t, dt_rst)
+  !---The restart's F must have the sign of F0_vac (restarts written before 2026-12-14 have F > 0 whatever F0_vac was)
+  CALL b_sim%u%get_local(f_chk, 7)
+  IF(SUM(f_chk)*F0_vac < 0.d0) CALL oft_abort( &
+    'Restart F has the opposite sign to F0_vac: keep the restart sign','diiid_vde',__FILE__)
+  DEALLOCATE(f_chk)
   IF(coils%nt > 0)THEN
     CALL coils%eval(t, coil_currs)
     CALL b_sim%set_coils(coil_currs)

@@ -44,14 +44,17 @@ CONTAINS
 !> Read the mesh (native_mesh_options), the Lagrange space at the file's element order, and the device (coils,
 !! conductors with their TokaMaker resistivity) and equilibrium from the TokaMaker file (group "tokamaker"), plus the
 !! tokamaker_f.prof / tokamaker_p.prof profiles. Coils are free-boundary (machine%free); F outside the plasma is
-!! |F0_vac|. Returns the conductor names and their region ids (cond_dict order)
+!! F0_vac, WITH its sign: the sign sets the toroidal-field direction relative to the plasma current and must match the
+!! TokaMaker equilibrium (rcentr*bcentr of the g-file; e.g. DIII-D #93204: -3.018). Until 2026-12-14 this was ABS(F0_vac),
+!! which reversed B_T for negative-F equilibria (only J_pol flips; poloidal halo currents then have the wrong sign).
+!! Returns the conductor names and their region ids (cond_dict order)
 !---------------------------------------------------------------------------
 SUBROUTINE mug_load_tokamaker(mg_mesh, ML_blagrange, machine, equil, F0_vac, cond_names, cond_reg)
 TYPE(multigrid_mesh), INTENT(inout) :: mg_mesh !< Mesh (constructed here)
 TYPE(oft_ml_fem_type), TARGET, INTENT(inout) :: ML_blagrange !< Lagrange space (set up here)
 TYPE(gs_factory), TARGET, INTENT(inout) :: machine !< Device
 TYPE(gs_equil), TARGET, INTENT(inout) :: equil !< Equilibrium
-REAL(r8), INTENT(in) :: F0_vac !< Vacuum F = R*B_phi [T m] (sign not used)
+REAL(r8), INTENT(in) :: F0_vac !< Vacuum F = R*B_phi [T m], signed (sets the B_T direction; must match the equilibrium)
 CHARACTER(LEN=80), ALLOCATABLE, INTENT(out) :: cond_names(:) !< Conductor names (tokamaker/cond_dict)
 INTEGER(i4), ALLOCATABLE, INTENT(out) :: cond_reg(:) !< Region id of each conductor name
 CLASS(oft_scalar_bfem), POINTER :: blagrange
@@ -130,9 +133,9 @@ ALLOCATE(equil%coil_currs(machine%ncoil_regs))
 CALL hdf5_read(equil%coil_currs,TRIM(fname),"tokamaker/coil_currents",success)
 equil%coil_currs = equil%coil_currs*mu0
 equil%mode = 0
-equil%I%f_offset = ABS(F0_vac)
+equil%I%f_offset = F0_vac
 equil%device => machine
-WRITE(*,'(A,ES12.4,A)')' Vacuum F0 = R*B_phi (F0_vac) =',ABS(F0_vac),' T m'
+WRITE(*,'(A,ES12.4,A)')' Vacuum F0 = R*B_phi (F0_vac, signed) =',F0_vac,' T m'
 DEALLOCATE(psi_eq, coil_nturns_file, coil_names, dim_sizes)
 END SUBROUTINE mug_load_tokamaker
 !---------------------------------------------------------------------------
