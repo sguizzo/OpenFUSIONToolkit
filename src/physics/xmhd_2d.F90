@@ -102,6 +102,7 @@ TYPE, public :: oft_xmhd_2d_sim
   REAL(r8), ALLOCATABLE :: gamma(:) !< adiabatic index, by region, by region
   REAL(r8), ALLOCATABLE :: D_diff(:) !< diffusivity, by region
   REAL(r8) :: den_scale = 1.d19 !< scale factor used to normalize density
+  REAL(r8) :: vel_scale = 1.d0 !< Velocity scale [m/s], as vel_scale of the 3D xmhd.F90: the solution vector holds v/vel_scale (fields 2-4) and W/vel_scale (hyperviscosity W fields), and the momentum and W residual rows are divided by vel_scale, so their weight in the absolute nl_tol drops by vel_scale. Restart files and plots stay in m/s (rst_save/rst_load convert). Set before rst_load. 1 = off (default)
   REAL(r8) :: T_floor = -1.d0 !< Temperature floor [eV], as temp_floor of the 3D xmhd.F90: (1) every term except the dT/dt mass term, and the Spitzer resistivity (also the lagged snapshot), uses max(T,T_floor); (2) cells where T < T_floor at any quadrature point are flagged (T_floor_flag = max (T_floor-T)/T_floor); at each step start (xmhd_2d_floor_update) the per-cell source T_floor_src = max(T_floor_src/2 (dropped below 1e-2), min(2,flag)) adds heating dT/dt = T_floor_src*T_floor/(4 dt) in that cell (explicit, no Jacobian term; 2 and 1/4 as xmhd.F90). <= 0 disables; compressible only
   REAL(r8), ALLOCATABLE :: T_floor_flag(:) !< Per cell: max (T_floor-T)/T_floor seen since the last source update (see T_floor)
   REAL(r8), ALLOCATABLE :: T_floor_src(:) !< Per cell: floor heating amplitude for the current step (see T_floor)
@@ -686,6 +687,8 @@ DO i=1,mesh%nc
     END DO
     n = n * self%parent_sim%den_scale
     dn = dn * self%parent_sim%den_scale
+    vel = vel * self%parent_sim%vel_scale
+    dvel = dvel * self%parent_sim%vel_scale
     div_vel = dvel(1,1) + dvel(3,3)
     btmp = cross_product(dpsi, [0.d0,1.d0,0.d0]) + by*[0.d0,1.d0,0.d0] + B_0
 
@@ -717,11 +720,11 @@ DO i=1,mesh%nc
     !$omp atomic
     n_res(cell_dofs(jr)) = n_res(cell_dofs(jr)) + res_loc(jr,1)/self%parent_sim%den_scale
     !$omp atomic
-    velx_res(cell_dofs(jr)) = velx_res(cell_dofs(jr)) + res_loc(jr,2)
+    velx_res(cell_dofs(jr)) = velx_res(cell_dofs(jr)) + res_loc(jr,2)/self%parent_sim%vel_scale
     !$omp atomic
-    vely_res(cell_dofs(jr)) = vely_res(cell_dofs(jr)) + res_loc(jr,3)
+    vely_res(cell_dofs(jr)) = vely_res(cell_dofs(jr)) + res_loc(jr,3)/self%parent_sim%vel_scale
     !$omp atomic
-    velz_res(cell_dofs(jr)) = velz_res(cell_dofs(jr)) + res_loc(jr,4)
+    velz_res(cell_dofs(jr)) = velz_res(cell_dofs(jr)) + res_loc(jr,4)/self%parent_sim%vel_scale
     IF(.NOT.incomp)THEN !---Skip field 5 (pressure)for incompressible
       !$omp atomic
       T_res(cell_dofs(jr)) = T_res(cell_dofs(jr)) + res_loc(jr,5)
@@ -1033,6 +1036,13 @@ DO i=1,mesh%nc
     END IF
     n = n * self%parent_sim%den_scale
     dn = dn * self%parent_sim%den_scale
+    !---Velocity scale: the vector holds v/vel_scale and W/vel_scale; work in m/s here
+    vel = vel * self%parent_sim%vel_scale
+    dvel = dvel * self%parent_sim%vel_scale
+    IF (hyp_on) THEN
+      Wv = Wv * self%parent_sim%vel_scale
+      dW = dW * self%parent_sim%vel_scale
+    END IF
     !---Temperature floor (per-cell scheme of xmhd.F90): flag the cell, use max(T,T_floor) in every
     !   term except the dT/dt mass term (T_mass), and add this step's per-cell heating source
     !   (sink_term < 0; the only explicit T source/sink besides Ohmic heating)
@@ -1320,11 +1330,11 @@ DO i=1,mesh%nc
     !$omp atomic
     n_res(cell_dofs(jr)) = n_res(cell_dofs(jr)) + res_loc(jr,1)/self%parent_sim%den_scale
     !$omp atomic
-    velx_res(cell_dofs(jr)) = velx_res(cell_dofs(jr)) + res_loc(jr,2)
+    velx_res(cell_dofs(jr)) = velx_res(cell_dofs(jr)) + res_loc(jr,2)/self%parent_sim%vel_scale
     !$omp atomic
-    vely_res(cell_dofs(jr)) = vely_res(cell_dofs(jr)) + res_loc(jr,3)
+    vely_res(cell_dofs(jr)) = vely_res(cell_dofs(jr)) + res_loc(jr,3)/self%parent_sim%vel_scale
     !$omp atomic
-    velz_res(cell_dofs(jr)) = velz_res(cell_dofs(jr)) + res_loc(jr,4)
+    velz_res(cell_dofs(jr)) = velz_res(cell_dofs(jr)) + res_loc(jr,4)/self%parent_sim%vel_scale
     !$omp atomic
     psi_res(cell_dofs(jr)) = psi_res(cell_dofs(jr)) + res_loc(jr,6)
     !$omp atomic
@@ -1335,7 +1345,7 @@ DO i=1,mesh%nc
       DO k=1,3
         IF(self%parent_sim%w_ind(k)==0)CYCLE
         !$omp atomic
-        W_res(k,cell_dofs(jr)) = W_res(k,cell_dofs(jr)) + resW_loc(jr,k)
+        W_res(k,cell_dofs(jr)) = W_res(k,cell_dofs(jr)) + resW_loc(jr,k)/self%parent_sim%vel_scale
       END DO
     END DO
   END IF
@@ -1576,6 +1586,7 @@ REAL(r8), POINTER, DIMENSION(:) :: n_weights,T_weights, psi_weights, by_weights,
 REAL(r8), POINTER, DIMENSION(:,:) :: vel_weights
 REAL(r8), POINTER, DIMENSION(:) :: psi_vac_weights, T_eta_weights, n_eta_weights
 REAL(r8) :: pres_fac !< Enables the Jacobian of the pressure-conserving density diffusion term when evolve_pressure=.TRUE.
+LOGICAL, ALLOCATABLE :: vel_blk(:) !< Field holds a velocity-like unknown (v_R, v_phi, v_Z, W): scaled by vel_scale
 integer(KIND=omp_lock_kind), allocatable, dimension(:) :: tlocks
 class(oft_vector), pointer :: tmp
 type(oft_quad_type), pointer :: quad
@@ -1624,6 +1635,12 @@ IF(ohm_on.AND.(.NOT.jrow_on))CALL oft_abort('Ohmic heating needs the auxiliary J
 ohm_impl = ohm_on .AND. eta_lag .AND. self%ohmic_eta_implicit
 IF(jrow_on)CALL a%get_local(jq_weights,self%j_ind)
 CALL hyper_check(self,'build_approx_jacobian')
+ALLOCATE(vel_blk(self%fe_rep%nfields))
+vel_blk = .FALSE.
+vel_blk(2:4) = .TRUE.
+DO i=1,3
+  IF(self%w_ind(i)>0)vel_blk(self%w_ind(i)) = .TRUE.
+END DO
 !--Setup thread locks
 ALLOCATE(tlocks(self%fe_rep%nfields))
 DO i=1,self%fe_rep%nfields
@@ -1794,6 +1811,8 @@ DO i=1,mesh%nc
     END DO
     n = n * self%den_scale
     dn = dn * self%den_scale
+    vel = vel * self%vel_scale
+    dvel = dvel * self%vel_scale
     !---Spitzer resistivity (compressible only), matching nlfun_apply so the preconditioner uses the same eta
     !---Temperature floor, matching nlfun_apply: coefficients use max(T,T_floor); the per-cell
     !   source is explicit (constant within a step), so it adds nothing to the Jacobian
@@ -2370,6 +2389,22 @@ DO i=1,mesh%nc
     jac_loc(1, jr)%m = jac_loc(1, jr)%m / self%den_scale
     jac_loc(jr, 1)%m = jac_loc(jr, 1)%m * self%den_scale
   END DO
+  !---Velocity scale: velocity-like rows (v, W) / vel_scale, velocity-like columns * vel_scale
+  IF (self%vel_scale /= 1.d0) THEN
+    DO jr = 1,self%fe_rep%nfields
+      DO jc = 1,self%fe_rep%nfields
+        IF (vel_blk(jr) .EQV. vel_blk(jc)) CYCLE
+        IF (ALLOCATED(self%jac_mask)) THEN
+          IF (self%jac_mask(jr,jc) == 0) CYCLE
+        END IF
+        IF (vel_blk(jr)) THEN
+          jac_loc(jr, jc)%m = jac_loc(jr, jc)%m / self%vel_scale
+        ELSE
+          jac_loc(jr, jc)%m = jac_loc(jr, jc)%m * self%vel_scale
+        END IF
+      END DO
+    END DO
+  END IF
   !---Apply Boundary Conditions
   IF (incomp) THEN
     CALL self%fe_rep%mat_zero_local_rows(jac_loc,self%T_bc(cell_dofs_p),5)
@@ -2403,7 +2438,7 @@ END BLOCK
 DO i=1,self%fe_rep%nfields
   CALL omp_destroy_lock(tlocks(i))
 END DO
-DEALLOCATE(tlocks)
+DEALLOCATE(tlocks, vel_blk)
 IF(ASSOCIATED(jq_weights))DEALLOCATE(jq_weights)
 IF(oft_debug_print(2))write(*,'(4X,A)')'Setting BCs'
 CALL fem_dirichlet_diag(oft_blagrange,self%jacobian,self%n_bc,1)
@@ -2712,7 +2747,29 @@ CALL u%get_local(psi_tmp, 6)
 CALL self%psi_vac%get_local(psi_vac_tmp)
 psi_tmp = psi_tmp + psi_vac_tmp
 CALL u%restore_local(psi_tmp,6)
-CALL self%fe_rep%vec_save(u,filename,path)
+IF(self%vel_scale /= 1.d0)THEN
+  BLOCK
+  !---Restart files hold v and W in m/s: scale a copy (u itself is left unchanged)
+  CLASS(oft_vector), POINTER :: us
+  REAL(r8), POINTER :: vtmp(:)
+  INTEGER(i4) :: k
+  NULLIFY(us, vtmp)
+  CALL u%new(us)
+  CALL us%add(0.d0,1.d0,u)
+  DO k=1,self%fe_rep%nfields
+    IF(.NOT.((k>=2.AND.k<=4).OR.ANY(self%w_ind==k)))CYCLE
+    CALL us%get_local(vtmp,k)
+    vtmp = vtmp*self%vel_scale
+    CALL us%restore_local(vtmp,k)
+  END DO
+  IF(ASSOCIATED(vtmp))DEALLOCATE(vtmp)
+  CALL self%fe_rep%vec_save(us,filename,path)
+  CALL us%delete
+  DEALLOCATE(us)
+  END BLOCK
+ELSE
+  CALL self%fe_rep%vec_save(u,filename,path)
+END IF
 IF(oft_env%head_proc)THEN
   CALL hdf5_write(t,filename,'t')
   CALL hdf5_write(dt,filename,'dt')
@@ -2833,11 +2890,11 @@ DO
   CALL mesh%save_vertex_scalar(plot_vals,xdmf_plot,'n')
   !Plot velocity
   CALL u%get_local(plot_vals,2)
-  plot_vec(1,:)=plot_vals
+  plot_vec(1,:)=plot_vals*self%vel_scale
   CALL u%get_local(plot_vals,3)
-  plot_vec(3,:)=plot_vals
+  plot_vec(3,:)=plot_vals*self%vel_scale
   CALL u%get_local(plot_vals,4)
-  plot_vec(2,:)=plot_vals
+  plot_vec(2,:)=plot_vals*self%vel_scale
   CALL mesh%save_vertex_vector(plot_vec,xdmf_plot,'V')
   !Plot temperature (compressible only)
   IF(.NOT.self%incomp)THEN
@@ -2944,6 +3001,21 @@ ELSE
   CALL self%fe_rep%vec_load(u,filename,path)
 END IF
 END BLOCK
+IF(self%vel_scale /= 1.d0)THEN
+  BLOCK
+  !---Restart files hold v and W in m/s; the solution vector holds them divided by vel_scale
+  REAL(r8), POINTER :: vtmp(:)
+  INTEGER(i4) :: k
+  NULLIFY(vtmp)
+  DO k=1,self%fe_rep%nfields
+    IF(.NOT.((k>=2.AND.k<=4).OR.ANY(self%w_ind==k)))CYCLE
+    CALL u%get_local(vtmp,k)
+    vtmp = vtmp/self%vel_scale
+    CALL u%restore_local(vtmp,k)
+  END DO
+  IF(ASSOCIATED(vtmp))DEALLOCATE(vtmp)
+  END BLOCK
+END IF
 IF(PRESENT(t))CALL hdf5_read(t,filename,'t')
 IF(PRESENT(dt))CALL hdf5_read(dt,filename,'dt')
 DEBUG_STACK_POP

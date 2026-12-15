@@ -160,6 +160,7 @@ LOGICAL :: lu_verbose = .FALSE. !< STRUMPACK only: print its factorization/solve
 LOGICAL :: newton_backtrack = .FALSE. !< Backtracking in the Newton solver
 LOGICAL :: free_F_boundary = .FALSE. !< Natural (no-current) condition for F = R B_phi on the outer mesh boundary, which conserves the
   !! domain's toroidal flux, instead of the default fixed F (fixed TF current, M3D-C1 iconst_bz = 1); core02p2 chain stages 0-2: free
+REAL(r8) :: vel_scale = 1.d0 !< Velocity scale [m/s] of the solver unknowns (xmhd_2d vel_scale, as 3D xmhd.F90's): v/vel_scale is solved for, so the momentum rows weigh 1/vel_scale in the absolute nl_tol; restarts and plots stay in m/s; 1 = off
 LOGICAL :: lu_symm_pattern = .TRUE. !< With lu_reduce_pinned and lu_package = 'strumpack' (ignored otherwise): pad the reduced LU matrix to a symmetric pattern, so STRUMPACK skips re-symmetrizing it on every refactorization (mugtok_td lu_symm_pattern; exact)
 LOGICAL :: lu_reduce_pinned = .TRUE. !< Leave the pinned DOFs (diagonal-only rows) out of the LU factorization (exact; mugtok_td lu_reduce_pinned; 2.2x faster factorization, half the memory on SPARC)
 LOGICAL :: lu_matching = .FALSE. !< lu_package = 'strumpack': MC64 matching + scaling (.FALSE.: skipped, saves ~2.6 s serial per refactorization on SPARC; pivoting only within fronts. EXPERIMENTAL, check GMRES counts on hard states)
@@ -173,7 +174,7 @@ NAMELIST/diiid_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   ohmic_vde,ohmic_tq,ohmic_cq,evolve_pressure_vde,evolve_pressure_tq,evolve_pressure_cq, &
   dt_start,dt_vde,dt_tq,dt_max_tq,dt_cq,dt_adapt_vde,dt_adapt_tq,dt_adapt_cq,lin_its_target,dt_hist,dt_grow_steps, &
   spitzer_T_off,spitzer_fac,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol,ohmic_eta_implicit,T_floor, &
-  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,lu_compression,lu_comp_rel_tol,lu_verbose,newton_backtrack,lu_reduce_pinned,lu_symm_pattern,lu_matching,free_F_boundary
+  lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,lu_compression,lu_comp_rel_tol,lu_verbose,newton_backtrack,lu_reduce_pinned,lu_symm_pattern,lu_matching,free_F_boundary,vel_scale
 !------------------------------------------------------------------------------
 ! Initialize environment and read options
 !------------------------------------------------------------------------------
@@ -217,6 +218,8 @@ b_sim%lu_reduce_pinned = lu_reduce_pinned
 b_sim%lu_symm_pattern = lu_symm_pattern .AND. (TRIM(lu_package)=='strumpack') ! MUMPS gains nothing from the padding
 CALL b_sim%setup_mhd(equil, dt, lin_tol, nl_tol, mhd_flag, toroidal_flow=.FALSE.)
 b_sim%mug%eta = eta_reg
+IF(vel_scale <= 0.d0)CALL oft_abort('vel_scale must be > 0','diiid_vde',__FILE__)
+b_sim%mug%vel_scale = vel_scale
 IF(free_F_boundary) b_sim%mug%by_bc = .FALSE. ! natural F condition on the outer boundary (setup pins F there)
 WRITE(*,'(A,L2)')' F = R B_phi free on the outer boundary (free_F_boundary):',free_F_boundary
 b_sim%mug%D_diff(1) = D_diff

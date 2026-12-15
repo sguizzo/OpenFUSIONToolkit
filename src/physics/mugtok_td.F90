@@ -243,6 +243,7 @@ IF (PRESENT(toroidal_flow)) tor_flow = toroidal_flow
 mhd_sim%cyl_flag = .TRUE.
 mhd_sim%dt = dt
 mhd_sim%den_scale = 1.d0
+mhd_sim%vel_scale = 1.d0 !v in m/s on this (incompressible) path; vel_scale is only an option of setup_mugtok_mhd_td
 
 mhd_sim%hyper_visc = self%hyper_visc
 mhd_sim%ohmic = self%ohmic
@@ -2202,11 +2203,11 @@ DO
   CALL mesh%save_vertex_scalar(plot_vals,xdmf_plot,'n')
   !---Velocity
   CALL u%get_local(plot_vals,2)
-  plot_vec(1,:)=plot_vals
+  plot_vec(1,:)=plot_vals*self%mug%vel_scale
   CALL u%get_local(plot_vals,3)
-  plot_vec(2,:)=plot_vals
+  plot_vec(2,:)=plot_vals*self%mug%vel_scale
   CALL u%get_local(plot_vals,4)
-  plot_vec(3,:)=plot_vals
+  plot_vec(3,:)=plot_vals*self%mug%vel_scale
   CALL mesh%save_vertex_vector(plot_vec,xdmf_plot,'V')
   !---Temperature (compressible only)
   IF(.NOT.self%mug%incomp)THEN
