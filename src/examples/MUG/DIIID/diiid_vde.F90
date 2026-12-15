@@ -9,7 +9,9 @@
 ! (ohmic_*, evolve_pressure_*). Within the VDE the hyperviscosity can be raised at given times
 ! (t_hyper_switch) or axis heights (z_hyper_switch). Steps are shortened to end exactly on time-triggered
 ! events (switch times, TQ start and end); axis triggers act at the start of the first step after the axis
-! passes the height (or falls below it, vde_down). Coil currents: fixed at the equilibrium values, or prescribed in time (coil_file).
+! passes the height (or falls below it, vde_down). Coil currents: fixed at the equilibrium values, or prescribed in time (coil_file),
+! or prescribed at matched vertical position (coil_file + coil_zmatch_file: the measured currents of the moment the measured plasma
+! was as far down as the MUG axis is now).
 ! v_phi is pinned to 0. Defaults follow the v4 DIII-D #199373 chain; F0_vac, n_offset, T_scale and T_offset
 ! must be set (the case builder's mug_namelist_values.txt).
 ! Options: group &diiid_vde_options in oft.in (an unknown entry aborts).
@@ -36,6 +38,8 @@ TYPE(mug_dt_controller) :: dtc !< Adaptive dt controller (mug_dt_control)
 TYPE(mug_coil_table) :: coils !< Prescribed coil currents (coil_file)
 INTEGER(i4) :: nl_its, l_its, nretry
 REAL(r8), ALLOCATABLE, DIMENSION(:) :: coil_currs !< Coil currents passed to each step [mu0*A/turn]
+REAL(r8), ALLOCATABLE, DIMENSION(:) :: zm_t, zm_dz !< coil_zmatch_file table: coil_file time [s] and measured displacement [m]
+REAL(r8) :: t_coil = -HUGE(1.d0) !< coil_zmatch_file: coil_file time in use (latched, never decreases)
 REAL(r8), ALLOCATABLE, DIMENSION(:,:) :: eta_reg !< Resistivity [in-plane, out-of-plane] by region, in units of mu0
 LOGICAL, ALLOCATABLE, DIMENSION(:) :: mhd_flag
 CHARACTER(LEN=80), ALLOCATABLE, DIMENSION(:) :: cond_names
@@ -75,6 +79,13 @@ REAL(r8) :: T_offset = -1.d0 !< Temperature outside the plasma [eV]
 REAL(r8) :: m_i_plasma = 2.d0*proton_mass !< Physical (un-enhanced) plasma ion mass [kg]
 REAL(r8) :: D_diff = 1.542d0 !< Density diffusivity in the plasma [m^2/s]
 CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = '' !< Prescribed coil currents vs time (mug_coil_table format: 'nt ncol', then 't I_1..I_ncol' in A/turn, coil_id order); each step uses t+dt; empty: fixed at the equilibrium values
+CHARACTER(LEN=OFT_PATH_SLEN) :: coil_zmatch_file = '' !< With coil_file: apply its currents at matched vertical position instead of matched time.
+  !! Table: first line 'n', then n lines 't_tab[s] dz[m]' = the measured vertical displacement dz (e.g. zpos minus its pre-VDE
+  !! baseline) at coil_file time t_tab; dz monotone (non-strictly) along the table. Each step uses the coil_file currents at the t_tab
+  !! where the measured dz equals the MUG displacement z_axis - coil_zmatch_z0 at the START of the step (one step lag; O-point, not
+  !! the current centroid), latched so the coil time never runs backward. Displacements short of dz(1) use t_tab(1), beyond dz(n)
+  !! t_tab(n). Empty: time-matched (t+dt)
+REAL(r8) :: coil_zmatch_z0 = 0.d0 !< Undisplaced axis height [m] for coil_zmatch_file (the unseeded equilibrium O-point Z)
 !---Thermal-quench trigger
 REAL(r8) :: t_tq_start = -1.d0 !< Start of the thermal quench [s] (> 0: time trigger; on a restart after an axis-triggered TQ, set it to the
   !! TQ start time the run printed)
@@ -153,7 +164,7 @@ LOGICAL :: lu_symm_pattern = .TRUE. !< With lu_reduce_pinned and lu_package = 's
 LOGICAL :: lu_reduce_pinned = .TRUE. !< Leave the pinned DOFs (diagonal-only rows) out of the LU factorization (exact; mugtok_td lu_reduce_pinned; 2.2x faster factorization, half the memory on SPARC)
 LOGICAL :: lu_matching = .FALSE. !< lu_package = 'strumpack': MC64 matching + scaling (.FALSE.: skipped, saves ~2.6 s serial per refactorization on SPARC; pivoting only within fronts. EXPERIMENTAL, check GMRES counts on hard states)
 NAMELIST/diiid_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
-  F0_vac,n_offset,T_scale,T_offset,m_i_plasma,D_diff,coil_file, &
+  F0_vac,n_offset,T_scale,T_offset,m_i_plasma,D_diff,coil_file,coil_zmatch_file,coil_zmatch_z0, &
   t_tq_start,z_tq,vde_down,t_tq_dur, &
   visc_vde,visc_tq,visc_cq,visc_bulk_vde,visc_bulk_tq,visc_bulk_cq, &
   visc_hyper_vde,visc_hyper_tq,visc_hyper_cq,t_hyper_switch,z_hyper_switch,visc_hyper_switch,mu_hyper_switch, &
@@ -243,11 +254,19 @@ ALLOCATE(coil_currs(machine%ncoil_regs))
 coil_currs = equil%coil_currs
 IF(LEN_TRIM(coil_file) > 0)THEN
   CALL coils%read(coil_file, machine%ncoil_regs)
+  IF(LEN_TRIM(coil_zmatch_file) > 0) CALL zmatch_read()
   IF(rst_start <= 0 .AND. .NOT.plot_only)THEN ! fresh start: begin from the table's t = 0 currents (as the old driver)
-    CALL coils%eval(0.d0, coil_currs)
+    IF(ALLOCATED(zm_t))THEN
+      CALL zmatch_coils()
+      WRITE(*,'(A,ES14.6)')' Coil currents set from coil_file at the matched coil time ',t_coil
+    ELSE
+      CALL coils%eval(0.d0, coil_currs)
+      WRITE(*,'(A)')' Coil currents set from coil_file at t = 0'
+    END IF
     CALL b_sim%set_coils(coil_currs)
-    WRITE(*,'(A)')' Coil currents set from coil_file at t = 0'
   END IF
+ELSE IF(LEN_TRIM(coil_zmatch_file) > 0)THEN
+  CALL oft_abort('coil_zmatch_file needs coil_file','diiid_vde',__FILE__)
 END IF
 dtc%its_target = lin_its_target
 dtc%nhist_max = dt_hist
@@ -294,9 +313,14 @@ IF(rst_start > 0)THEN
     'Restart F has the opposite sign to F0_vac: keep the restart sign','diiid_vde',__FILE__)
   DEALLOCATE(f_chk)
   IF(coils%nt > 0)THEN
-    CALL coils%eval(t, coil_currs)
+    IF(ALLOCATED(zm_t))THEN ! the latch restarts from the restart's axis position
+      CALL zmatch_coils()
+      WRITE(*,'(A,ES14.6)')' Coil currents set from coil_file at the matched coil time ',t_coil
+    ELSE
+      CALL coils%eval(t, coil_currs)
+      WRITE(*,'(A,ES14.6)')' Coil currents set from coil_file at the restart time t = ',t
+    END IF
     CALL b_sim%set_coils(coil_currs)
-    WRITE(*,'(A,ES14.6)')' Coil currents set from coil_file at the restart time t = ',t
   END IF
   WRITE(*,'(A,I6,A,ES14.6,A,ES12.4)')' Resuming from restart file ',rst_start,'  t = ',t,'  dt = ',dt_rst
 END IF
@@ -404,7 +428,14 @@ DO i=rst_start+1,nstep_total
       dt = 0.5d0*(t_ev-t); dt_clipped = .TRUE.
     END IF
   END IF
-  IF(coils%nt > 0) CALL coils%eval(t+dt, coil_currs) ! prescribed coils at the end of the step
+  IF(coils%nt > 0)THEN
+    IF(ALLOCATED(zm_t))THEN ! matched position: from the axis at the start of the step
+      CALL zmatch_coils()
+      WRITE(*,'(A,ES14.6,A,F9.5)')' Coil time (matched position) ',t_coil,'  axis displacement [m] ',mug_axis_z(b_sim)-coil_zmatch_z0
+    ELSE
+      CALL coils%eval(t+dt, coil_currs) ! prescribed coils at the end of the step
+    END IF
+  END IF
   WRITE(*,*)"Step: ",i,"  t = ",t,"  kick_phase = ",phase,"  kappa(1) = ",b_sim%mug%kappa(1), &
     "  kappa_par = ",b_sim%mug%kappa(1)*b_sim%mug%cond_par_ratio, &
     "  mass_scale = ",b_sim%mug%m_i(1)/m_i_plasma,"  evolve_pressure = ",b_sim%mug%evolve_pressure, &
@@ -515,6 +546,49 @@ ELSE
   axis_reached = (z_ax >= zt)
 END IF
 END FUNCTION axis_reached
+!---------------------------------------------------------------------------
+!> Read coil_zmatch_file into zm_t, zm_dz (see coil_zmatch_file)
+!---------------------------------------------------------------------------
+SUBROUTINE zmatch_read()
+INTEGER(i4) :: u, n, k
+REAL(r8) :: sgn
+OPEN(NEWUNIT=u, FILE=TRIM(coil_zmatch_file), STATUS='old', ACTION='read')
+READ(u,*) n
+IF(n < 2) CALL oft_abort('coil_zmatch_file: need at least 2 rows','diiid_vde',__FILE__)
+ALLOCATE(zm_t(n), zm_dz(n))
+DO k=1,n
+  READ(u,*) zm_t(k), zm_dz(k)
+END DO
+CLOSE(u)
+sgn = SIGN(1.d0, zm_dz(n)-zm_dz(1))
+IF(zm_dz(n) == zm_dz(1) .OR. ANY(sgn*(zm_dz(2:n)-zm_dz(1:n-1)) < 0.d0) .OR. ANY(zm_t(2:n) < zm_t(1:n-1))) &
+  CALL oft_abort('coil_zmatch_file: dz must be monotone and t_tab non-decreasing','diiid_vde',__FILE__)
+WRITE(*,'(3A,I6,A,2F9.4,A,2ES12.4)')' Coil currents at matched position from ',TRIM(coil_zmatch_file),':',n, &
+  ' rows, dz ',zm_dz(1),zm_dz(n),' m, coil time ',zm_t(1),zm_t(n)
+END SUBROUTINE zmatch_read
+!---------------------------------------------------------------------------
+!> coil_zmatch_file: advance the latched coil time t_coil to the time the measured displacement equals the MUG axis
+!! displacement, and evaluate coil_file there into coil_currs
+!---------------------------------------------------------------------------
+SUBROUTINE zmatch_coils()
+INTEGER(i4) :: k, n
+REAL(r8) :: sgn, q, tq
+n = SIZE(zm_t)
+sgn = SIGN(1.d0, zm_dz(n)-zm_dz(1))
+q = sgn*(mug_axis_z(b_sim) - coil_zmatch_z0) ! along the table: sgn*zm_dz increases
+IF(q <= sgn*zm_dz(1))THEN
+  tq = zm_t(1)
+ELSE IF(q >= sgn*zm_dz(n))THEN
+  tq = zm_t(n)
+ELSE
+  DO k=1,n-1
+    IF(q < sgn*zm_dz(k+1)) EXIT
+  END DO
+  tq = zm_t(k) + (zm_t(k+1)-zm_t(k))*(q-sgn*zm_dz(k))/(sgn*(zm_dz(k+1)-zm_dz(k)))
+END IF
+t_coil = MAX(t_coil, tq)
+CALL coils%eval(t_coil, coil_currs)
+END SUBROUTINE zmatch_coils
 !---------------------------------------------------------------------------
 !> VDE hyperviscosity with the switches in effect (the TQ/CQ fall back to it)
 !---------------------------------------------------------------------------
