@@ -123,7 +123,8 @@ INTEGER(i4) :: dt_grow_steps = 0 !< Without adaptive dt: double dt (up to the ph
   !! except in the current quench, which uses 3 (its dt starts at the thermal-quench dt and must grow to dt_cq)
 !---Resistivity, heating, floors
 REAL(r8) :: spitzer_T_off = 7.5d0 !< Spitzer temperature offset [eV] (xmhd_2d spitzer_T_off; 7.5 = M3D-C1)
-REAL(r8) :: spitzer_fac = 1.d0 !< Factor on the Spitzer coefficient (1 = perpendicular, 0.511 = parallel as M3D-C1)
+REAL(r8) :: spitzer_fac = 1.d0 !< Factor on the Spitzer coefficient (1 = perpendicular, 0.511 = parallel as M3D-C1) in the settle, kick and VDE phases
+REAL(r8) :: spitzer_fac_tq = -1.d0, spitzer_fac_cq = -1.d0 !< ... in the thermal / current quench (< 0: previous phase; the core02p2 chain: 1 in the VDE, 0.511 from the TQ)
 REAL(r8) :: eta_plate_pol = 6.93d-7 !< Poloidal resistivity [Ohm*m] of the PLATE_* conductors (toroidal: file value)
 INTEGER(i4) :: pol_mult_regs(32) = 0 !< Conductor regions whose poloidal resistivity is multiplied by pol_mult (0 = unused)
 REAL(r8) :: pol_mult(32) = 1.d0 !< Factors on the poloidal eta of pol_mult_regs
@@ -164,7 +165,7 @@ NAMELIST/sparc_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   kappa_perp_kick,kappa_perp_vde,kappa_perp_tq,kappa_perp_cq,kappa_par, &
   dt_kick,dt_max_kick,dt_vde,dt_tq,dt_max_tq,dt_cq, &
   dt_adapt_kick,dt_adapt_vde,dt_adapt_tq,dt_adapt_cq,lin_its_target,dt_hist,dt_grow_steps, &
-  spitzer_T_off,spitzer_fac,eta_plate_pol,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol, &
+  spitzer_T_off,spitzer_fac,spitzer_fac_tq,spitzer_fac_cq,eta_plate_pol,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol, &
   ohmic_heating,ohmic_start_phase,ohmic_eta_implicit,T_floor, &
   lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,lu_compression,lu_comp_rel_tol,lu_verbose,newton_backtrack,lu_reduce_pinned,lu_symm_pattern,lu_matching,free_F_boundary,vel_scale,lu_dump_file, &
   nl_noise_test
@@ -259,6 +260,7 @@ ELSE
   WRITE(*,'(A,4ES11.3)')' Shear viscosity kick/vde/tq/cq: ',(pval(visc_kick,visc_vde,visc_tq,visc_cq,i),i=1,4)
 END IF
 WRITE(*,'(A,4ES11.3)')' Mass scale       kick/vde/tq/cq: ',(pval(mass_scale_kick,mass_scale_vde,mass_scale_tq,mass_scale_cq,i),i=1,4)
+WRITE(*,'(A,4ES11.3)')' spitzer_fac      kick/vde/tq/cq: ',(pval(spitzer_fac,spitzer_fac,spitzer_fac_tq,spitzer_fac_cq,i),i=1,4)
 WRITE(*,'(A,4ES11.3)')' kappa_perp       kick/vde/tq/cq: ',(pval(kappa_perp_kick,kappa_perp_vde,kappa_perp_tq,kappa_perp_cq,i),i=1,4)
 WRITE(*,'(A,L2,A,L2,A,L2,A,I2,A,ES11.3)')' Dynamic viscosity:',dyn_visc,'  hyperviscosity:',b_sim%hyper_visc, &
   '  Ohmic heating:',ohmic_heating,' from phase',ohmic_start_phase,'  kappa_par:',kappa_par
@@ -510,6 +512,7 @@ END IF
 b_sim%mug%cond_par_ratio = kappa_par/b_sim%mug%kappa(1)
 b_sim%mug%evolve_pressure = (ph >= 2)
 b_sim%mug%ohmic = ohmic_heating .AND. (ph >= ohmic_start_phase)
+spitzer_fac_2d = pval(spitzer_fac, spitzer_fac, spitzer_fac_tq, spitzer_fac_cq, ph) ! eta is recomputed from the lagged T every step
 END SUBROUTINE set_phase_coefs
 !---------------------------------------------------------------------------
 !> Hyperviscosity switch k is used (time or axis-height trigger set)
