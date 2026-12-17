@@ -16,7 +16,7 @@
 PROGRAM sparc_vde
 USE oft_base
 USE multigrid, ONLY: multigrid_mesh
-USE mhd_utils, ONLY: proton_mass
+USE mhd_utils, ONLY: proton_mass, mu0
 USE oft_gs, ONLY: gs_equil, gs_factory
 USE fem_base, ONLY: oft_ml_fem_type
 USE oft_lu, ONLY: oft_lusolver
@@ -130,6 +130,8 @@ INTEGER(i4) :: pol_mult_regs(32) = 0 !< Conductor regions whose poloidal resisti
 REAL(r8) :: pol_mult(32) = 1.d0 !< Factors on the poloidal eta of pol_mult_regs
 INTEGER(i4) :: gap_regs(32) = 0 !< Non-conductor regions that get the poloidal resistivity eta_gap_pol (F equation only)
 REAL(r8) :: eta_gap_pol = -1.d0 !< Poloidal resistivity [Ohm*m] of gap_regs (<= 0: mugtok_td's vacuum fallback); M3D-C1: 1.94e-3
+REAL(r8) :: eta_gap_pol_tq = -1.d0, eta_gap_pol_cq = -1.d0 !< ... in the thermal / current quench (< 0: previous phase); the core02p2 chain switched
+  !! gap eta on before the TQ. Needs gap_regs; the value is set at every phase entry (and on restart)
 REAL(r8) :: eta_vac_pol = -1.d0 !< Poloidal resistivity [Ohm*m] of the other non-plasma, non-conductor regions (<= 0: fallback)
 LOGICAL :: ohmic_heating = .FALSE. !< Ohmic heating eta*J^2 in the temperature equation (creates the J_phi field)
 INTEGER(i4) :: ohmic_start_phase = 0 !< With ohmic_heating: heating from this phase on (0 = whole run, 3 = from the thermal quench, as the core02p2 chain)
@@ -165,7 +167,7 @@ NAMELIST/sparc_vde_options/rst_start,nstep_total,plot_only,dt_min_frac, &
   kappa_perp_kick,kappa_perp_vde,kappa_perp_tq,kappa_perp_cq,kappa_par, &
   dt_kick,dt_max_kick,dt_vde,dt_tq,dt_max_tq,dt_cq, &
   dt_adapt_kick,dt_adapt_vde,dt_adapt_tq,dt_adapt_cq,lin_its_target,dt_hist,dt_grow_steps, &
-  spitzer_T_off,spitzer_fac,spitzer_fac_tq,spitzer_fac_cq,eta_plate_pol,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_vac_pol, &
+  spitzer_T_off,spitzer_fac,spitzer_fac_tq,spitzer_fac_cq,eta_plate_pol,pol_mult_regs,pol_mult,gap_regs,eta_gap_pol,eta_gap_pol_tq,eta_gap_pol_cq,eta_vac_pol, &
   ohmic_heating,ohmic_start_phase,ohmic_eta_implicit,T_floor, &
   lin_tol,lin_rtol,nl_tol,mf_b0,pre_freq,lu_package,lu_compression,lu_comp_rel_tol,lu_verbose,newton_backtrack,lu_reduce_pinned,lu_symm_pattern,lu_matching,free_F_boundary,vel_scale,lu_dump_file, &
   nl_noise_test
@@ -261,6 +263,7 @@ ELSE
 END IF
 WRITE(*,'(A,4ES11.3)')' Mass scale       kick/vde/tq/cq: ',(pval(mass_scale_kick,mass_scale_vde,mass_scale_tq,mass_scale_cq,i),i=1,4)
 WRITE(*,'(A,4ES11.3)')' spitzer_fac      kick/vde/tq/cq: ',(pval(spitzer_fac,spitzer_fac,spitzer_fac_tq,spitzer_fac_cq,i),i=1,4)
+IF(ANY(gap_regs > 1)) WRITE(*,'(A,4ES11.3)')' gap eta_pol      kick/vde/tq/cq: ',(pval(eta_gap_pol,eta_gap_pol,eta_gap_pol_tq,eta_gap_pol_cq,i),i=1,4)
 WRITE(*,'(A,4ES11.3)')' kappa_perp       kick/vde/tq/cq: ',(pval(kappa_perp_kick,kappa_perp_vde,kappa_perp_tq,kappa_perp_cq,i),i=1,4)
 WRITE(*,'(A,L2,A,L2,A,L2,A,I2,A,ES11.3)')' Dynamic viscosity:',dyn_visc,'  hyperviscosity:',b_sim%hyper_visc, &
   '  Ohmic heating:',ohmic_heating,' from phase',ohmic_start_phase,'  kappa_par:',kappa_par
@@ -494,6 +497,8 @@ END FUNCTION pval
 !---------------------------------------------------------------------------
 SUBROUTINE set_phase_coefs(ph)
 INTEGER(i4), INTENT(in) :: ph
+INTEGER(i4) :: k
+REAL(r8) :: eta_gap_ph
 b_sim%mug%nu(1) = pval(visc_kick, visc_vde, visc_tq, visc_cq, ph)
 b_sim%mug%nu_bulk(1) = pval(visc_bulk_kick, visc_bulk_vde, visc_bulk_tq, visc_bulk_cq, ph)
 b_sim%mug%nu4(1) = pval(visc_hyper_kick, hyp_vde(visc_hyper_vde, visc_hyper_switch), visc_hyper_tq, visc_hyper_cq, ph)
@@ -513,6 +518,16 @@ b_sim%mug%cond_par_ratio = kappa_par/b_sim%mug%kappa(1)
 b_sim%mug%evolve_pressure = (ph >= 2)
 b_sim%mug%ohmic = ohmic_heating .AND. (ph >= ohmic_start_phase)
 spitzer_fac_2d = pval(spitzer_fac, spitzer_fac, spitzer_fac_tq, spitzer_fac_cq, ph) ! eta is recomputed from the lagged T every step
+!---Gap poloidal eta by phase (mugtok_td reads mug%eta every residual; <= 0 keeps the setup value, i.e. eta_gap_pol or the fallback)
+eta_gap_ph = pval(eta_gap_pol, eta_gap_pol, eta_gap_pol_tq, eta_gap_pol_cq, ph)
+DO k=1,SIZE(gap_regs)
+  IF(gap_regs(k) <= 1 .OR. gap_regs(k) > SIZE(eta_reg,1)) CYCLE
+  IF(eta_gap_ph > 0.d0)THEN
+    b_sim%mug%eta(gap_regs(k),1) = eta_gap_ph/mu0
+  ELSE
+    b_sim%mug%eta(gap_regs(k),1) = eta_reg(gap_regs(k),1)
+  END IF
+END DO
 END SUBROUTINE set_phase_coefs
 !---------------------------------------------------------------------------
 !> Hyperviscosity switch k is used (time or axis-height trigger set)
